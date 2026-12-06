@@ -1,279 +1,185 @@
+---
+language:
+  - en
+  - code
+license: mit
+library_name: pytorch
+tags:
+  - riscv
+  - rv64im
+  - binary-generation
+  - code-generation
+  - reinforcement-learning
+  - reinforce
+  - flow-matching
+  - vae
+  - onnx
+  - differentiable-svg
+pipeline_tag: text-generation
+---
+
 # wwebtvmedia
 
-Deux générateurs pilotés par un **prompt texte**, entraînables sur une seule
-machine (GPU recommandé pour les images) :
+**wwebtvmedia** is a compact, end-to-end generative AI laboratory trainable on a single GPU (or rented Vast.ai instances) featuring:
 
-1. **Images** — VAE conditionné par prompt + flow matching (rectified flow)
-   dans l'espace latent, entraîné sur CIFAR-10 avec des captions synthétiques
-   dérivées des 10 classes. Le générateur complet (encodeur de texte +
-   intégration RK4 + décodeur) s'exporte en **un seul graphe ONNX** à batch
-   dynamique.
-2. **Code** — transformer décodeur byte-level entraîné sur des paires
-   `(prompt, code)` au format JSONL. La perte n'est appliquée que sur la
-   partie code : le modèle apprend à générer du code, pas à recopier les
-   prompts.
+1. **Direct RISC-V 64-bit (`RV64IM`) Binary Emission + RL** — A byte-level causal Transformer (`CodeGenerator`, ~10.8M parameters) that generates raw 32-bit little-endian RISC-V machine code directly from natural-language prompts, verified in-the-loop by a built-in pure-Python `RV64IM` SoC emulator (`riscv_emu.py`) and fine-tuned with KL-anchored REINFORCE (`train-riscv-rl`).
+2. **Text-Conditioned Image Generator** — A prompt-conditioned VAE + latent Rectified Flow Matching (`DriftNetwork` with EMA and RK4 ODE integration) trained on CIFAR-10 with synthetic captions, exported as a single dynamic-batch ONNX graph (`wwebtvmedia_image_generator.onnx`).
+3. **Byte-Level Code Generator with KV-Cache & ONNX Export** — Autoregressive O(n) KV-cache decoding and stateful ONNX export (`wwebtvmedia_code_generator.onnx`) verified bit-exact against PyTorch greedy decoding.
+4. **Differentiable SVG Vectorizer (`svg_fit.py`)** — Pure-PyTorch differentiable ellipse rasterizer optimizing vector primitives against target images or LLM-generated SVGs.
 
-## Installation
+---
+
+## Target Chip & ISA Architecture (`RV64IM`)
+
+The binary code generator targets the **RISC-V 64-bit `RV64IM`** instruction set architecture (ISA) under the **LP64** ABI (`-march=rv64im -mabi=lp64`):
+
+| Property | Specification |
+|---|---|
+| **Architecture / XLEN** | RISC-V 64-bit (`RV64I` base integer + `M` integer multiply/divide) |
+| **Instruction Encoding** | Fixed-width **32-bit (4-byte) little-endian** words (no `C` compressed 16-bit instructions) |
+| **ABI / Calling Convention** | `lp64` — arguments in `a0` (`x10`), `a1` (`x11`); return value in `a0` (`x10`) |
+| **Return Sentinel** | `ra` (`x1`) initialized to `0xFFFF_FFFF_FFFF_FFFC`; function exits via `ret` (`jalr x0, 0(ra)`, bytes `67 80 00 00`) |
+| **Supported Extensions** | `RV64I` (arithmetic, shifts, branches, `JAL`/`JALR`, `LB`/`LH`/`LW`/`LD`, `SB`/`SH`/`SW`/`SD`, `LUI`, `AUIPC`, `*W` 32-bit word ops) + `M` (`MUL`, `MULH`, `MULHSU`, `MULHU`, `DIV`, `DIVU`, `REM`, `REMU`, `MULW`, `DIVW`, `DIVUW`, `REMW`, `REMUW`) |
+
+### Asymmetric SoC Arena Memory Map & PMP Model
+
+`riscv_emu.py` models an asymmetric SoC worker sandbox with Physical Memory Protection (PMP) bounds and a cycle watchdog:
+
+| Region | Base Address | Size | Permissions | Purpose |
+|---|---|---|---|---|
+| **Dynamic Code Arena** | `0x8010_0000` | 64 KB (`0x1_0000`) | `RWX` | Loaded generated RV64IM machine code; initial `PC = 0x8010_0000` |
+| **Shared Mailbox / Stack** | `0x8100_0000` | 64 KB (`0x1_0000`) | `RW` | Worker stack (`sp` initialized at `0x8100_FF00`) and shared data |
+| **Trap & Watchdog** | — | 200,000 cycles | — | Captures `mcause`, `mepc`, `mtval` (illegal instruction `mcause=2`, misaligned fetch/load/store, PMP read/write faults `mcause=5/7`) |
+
+---
+
+## Proposed Hardware Boards & Virtual Targets
+
+Because `RV64IM` is a strict subset of `RV64GC` (`RV64IMAFDC`), any standard 64-bit RISC-V Linux or bare-metal core can execute the generated binaries natively (placed at an executable buffer or wrapped in an ELF/flat-binary harness).
+
+### Recommended Development Boards
+
+| Board | SoC / Core | ISA | RAM / Notes | Best Use Case |
+|---|---|---|---|---|
+| **StarFive VisionFive 2** | JH7110 (4× SiFive U74) | `RV64GC` | 4–8 GB LPDDR4 | Full Linux + `gcc`/`qemu` host & native execution of generated kernels |
+| **Milk-V Duo / Duo 256M** | Sophgo CV1800B / SG2002 (XuanTie C906) | `RV64GC` | 64–256 MB | Ultra-low-cost (~$5–$10) edge SBC for asymmetric SoC worker offloading |
+| **Sipeed LicheeRV Nano** | Sophgo SG2002 (XuanTie C906) | `RV64GC` | 256 MB | Compact embedded RISC-V Linux/RTOS target |
+| **Kendryte K230 (CanMV-K230)** | Dual-core XuanTie C908 | `RV64GC` | 512 MB–1 GB | High-performance edge AI + RV64 worker experiments |
+| **SiFive HiFive Premier P550 / Unmatched** | EIC7700X / FU740 | `RV64GC` | 8–32 GB | Workstation-class RISC-V development & benchmarking |
+| **FPGA Soft-Core (VexRiscv64 / Rocket / CVA6)** | Lattice ECP5 / Xilinx Artix-7 | `RV64IM` | Configurable BRAM/DDR | Exact hardware match for pure `RV64IM` + custom `0x8010_0000` / `0x8100_0000` PMP arena |
+
+### Virtual Targets
+
+- **Built-in `RV64Emulator` (`riscv_emu.py`)**: Zero-dependency pure-Python RV64IM interpreter with cycle counting, PMP bounds checking, and trap reporting.
+- **QEMU (`qemu-riscv64` / `qemu-system-riscv64 -machine virt`)**: Standard QEMU `virt` machine places DRAM starting at `0x8000_0000`, aligning directly with the `0x8010_0000` arena base.
+
+> **Compatibility Note:** 32-bit RISC-V microcontrollers such as **ESP32-C3 / ESP32-C6** (`RV32IMC`) or **CH32V003** (`RV32EC`) are **not** binary-compatible with `RV64IM` output due to 32-bit `XLEN` and `RV64`-specific `*W` instructions (`ADDW`, `MULW`, etc.).
+
+---
+
+## Verified Examples
+
+The examples below were executed against the trained checkpoint (`vast_outputs/code_checkpoint.pth`, epoch 193, loss `0.000375`) and verified with `riscv64-linux-gnu-objdump` and `RV64Emulator`:
+
+### 1. Addition (`a0 + a1`)
+Prompt: `"rv64: add two integers a + b"` (`a0=4, a1=5`)
+- **Generated Bytes (8 B):** `3305b50067800000`
+- **Disassembly:**
+  ```asm
+  80100000:  00b50533    add  a0, a0, a1
+  80100004:  00008067    ret
+  ```
+- **Emulator Result:** `ok=True a0=9 cycles=2 mcause=None`
+
+### 2. Greatest Common Divisor (`gcd(a, b)`)
+Prompt: `"rv64: gcd of a and b"` (`a0=48, a1=18`)
+- **Generated Bytes (32 B):** `93070500638c050013850500b3e5b70293070500e39a05fe6780000067800000`
+- **Disassembly:**
+  ```asm
+  80100000:  00050793    mv    a5, a0
+  80100004:  00058c63    beqz  a1, 0x8010001c
+  80100008:  00058513    mv    a0, a1
+  8010000c:  02b7e5b3    rem   a1, a5, a1
+  80100010:  00050793    mv    a5, a0
+  80100014:  fe059ae3    bnez  a1, 0x80100008
+  80100018:  00008067    ret
+  8010001c:  00008067    ret
+  ```
+- **Emulator Result:** `ok=True a0=6 cycles=15 mcause=None`
+
+### 3. Fibonacci (`fib(7)`)
+Prompt: `"rv64: fibonacci n"` (`a0=7`)
+- **Generated Bytes (52 B):** Iterative loop using `blez`, `add`, `bne`, `ret`
+- **Emulator Result:** `ok=True a0=13 cycles=41 mcause=None`
+
+### 4. Recursive Chain-of-Thought Factorial (`6!`)
+Prompt: `"rv64 cot: base n<=1 return 1; else return n * rec(n-1)"` (`a0=6`)
+- **Generated Bytes (48 B):** `bge` base-case check + `mul` loop
+- **Emulator Result:** `ok=True a0=720 cycles=25 mcause=None`
+
+---
+
+## Code Description
+
+| File | Role & Key Components |
+|---|---|
+| [`main.py`](main.py) | **Core models, training, inference & ONNX export (1,412 lines).** Contains: <br>• **Image pipeline**: `TextEncoder` (2-layer transformer), `PromptConditionedVAE` (32×32 → 4×8×8 latents), `DriftNetwork` (ResFiLM + `TimeEmbedding`), `EMA`, `ONNXImageGenerator` (unrolled 20-step RK4 ODE).<br>• **Code / RISC-V pipeline**: `CausalSelfAttention` (with `past_kv` cache), `SwiGLU`, `DecoderBlock`, `CodeGenerator` (byte-level, `VOCAB_SIZE=260`, `dim=384`, `heads=8`, `layers=6`, `max_len=1024`, tied embeddings), `CodePairDataset` (loss masked to code tokens after `SEP`).<br>• **RL & Inference**: `generate_riscv` (proactive trap-retry loop), `train_riscv_rl` (REINFORCE + KL penalty against frozen reference model + greedy guard), `ONNXCodeGenerator` + `export_code_onnx` + `generate_code_onnx`. |
+| [`riscv_emu.py`](riscv_emu.py) | **RV64IM Emulator & Toolchain Wrapper (566 lines).** Implements `RV64Emulator` (full RV64I + M-extension decoder/executor, 64 KB RWX arena at `0x8010_0000`, 64 KB RW mailbox/stack at `0x8100_0000`, PMP bounds, cycle watchdog, `mcause`/`mepc`/`mtval` traps), `assemble_rv64`, `compile_c_to_rv64_bin`, `disassemble_rv64`, `run_qemu_rv64`, `run_rv64`, and `self_test()`. |
+| [`generate_riscv_dataset.py`](generate_riscv_dataset.py) | **RISC-V Binary Corpus Builder (537 lines).** Combines hand-verified synthetic RV64IM kernels (`build_synthetic_entries`), recursive CoT C-compiled kernels (`build_recursive_cot_entries`), LLM-synthesized C functions compiled via `riscv64-gcc` (`build_llm_entries`), and Hugging Face `ronantakizawa/leetcode-assembly` rows (`build_web_entries`) into `data/riscv_binary_pairs.jsonl` (276 pairs). |
+| [`generate_dataset.py`](generate_dataset.py) | **Two-Phase LLM Code Dataset Generator.** Produces `(prompt, code)` JSONL pairs using Anthropic Claude (`AnthropicProvider`) or DeepSeek (`DeepSeekProvider`) with Pydantic schemas, resume/deduplication, and `--dry-run`. |
+| [`svg_fit.py`](svg_fit.py) | **Differentiable SVG Rasterizer (`DiffSVG`).** Parameterizes N colored ellipses + background, renders with soft coverage & source-over compositing in PyTorch, optimizes MSE against a target image or LLM-generated SVG, and reports `MSE` / `PSNR`. |
+| [`scripts/vast_manager.py`](scripts/vast_manager.py) | **Vast.ai GPU Orchestrator.** Searches/rents GPU instances, deploys the repo, launches `tmux` training (`image`, `code`, `riscv`, `both`), streams logs, and pulls artifacts into `vast_outputs/`. |
+| [`tests/test_nonreg.py`](tests/test_nonreg.py) | **Non-Regression Test Suite (11 tests).** Verifies `RV64Emulator`, recursive C compilation, dataset alignment, KV-cache equivalence (`atol=1e-5`), proactive retry on traps, single-step RL, mocked LLM synthesis, and 16 trained RV64IM inference kernels. |
+
+---
+
+## Installation & Quickstart
 
 ```bash
 git clone https://github.com/ybenyedder/wwebtvmedia.git
 cd wwebtvmedia
-./setup.sh                 # crée .venv, installe tout, demande la clé + l'URL du LLM
+./setup.sh                  # creates .venv, installs dependencies, configures .env
 source .venv/bin/activate
 ```
 
-### Script d'installation (recommandé)
-
-`setup.sh` crée un environnement virtuel, installe toutes les dépendances, puis
-demande la **clé d'API** et l'**URL** du LLM et les enregistre dans un fichier
-`.env` :
+### Run Tests & Emulator Self-Test
 
 ```bash
-./setup.sh
-source .venv/bin/activate
+python3 riscv_emu.py test
+python3 -m unittest discover -s tests -v
 ```
 
-Le script demande le fournisseur (`anthropic` ou `deepseek`), la clé d'API et
-l'URL de base, et écrit `.env` (permissions `600`, ignoré par git). Options :
+### RISC-V Binary Training, RL & Inference
 
 ```bash
-WWEBTV_SYSTEM_SITE=1 ./setup.sh   # réutilise les paquets système (ex. torch déjà installé)
-WWEBTV_VENV=env ./setup.sh        # nom de l'environnement virtuel
-```
-
-### Installation manuelle
-
-```bash
-python -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-cp .env.example .env               # puis renseignez la clé et l'URL du LLM
-```
-
-### Configuration du LLM (`.env`)
-
-Les scripts qui appellent un LLM (`generate_dataset.py`, `svg_fit.py
---from-llm-svg`) chargent `.env` **automatiquement** au démarrage. Variables
-reconnues :
-
-| Variable | Rôle |
-|---|---|
-| `LLM_PROVIDER` | fournisseur par défaut : `anthropic` ou `deepseek` |
-| `ANTHROPIC_API_KEY` | clé d'API Claude |
-| `ANTHROPIC_BASE_URL` | URL de base Claude (optionnelle) |
-| `DEEPSEEK_API_KEY` | clé d'API DeepSeek |
-| `DEEPSEEK_BASE_URL` | URL de base DeepSeek (défaut `https://api.deepseek.com`) |
-
-Voir `.env.example` pour un modèle prêt à copier.
-
-## Utilisation
-
-```bash
-# 1. Images : phase 1 (VAE + encodeur de texte) puis phase 2 (flow matching),
-#    avec reprise automatique sur checkpoint, export ONNX et grille d'exemples
-python main.py train-image
-
-# 2. Code : entraînement sur les paires (prompt, code)
-python main.py train-code --data data/code_pairs.jsonl --epochs 100
-
-# Génération
-python main.py generate-image --prompt "une photo de chat" --n 8
-python main.py generate-image --prompt "une photo de chat" --prompt "un camion"
-python main.py generate-code  --prompt "écris une fonction fibonacci"
-
-# Ré-export ONNX seul (après entraînement)
-python main.py export-onnx           # générateur d'images
-python main.py export-code-onnx      # générateur de code (avec cache KV)
-
-# Génération de code via le graphe ONNX + cache KV (sous onnxruntime)
-python main.py generate-code-onnx --prompt "écris une fonction fibonacci" --seed 0
-```
-
-## Données d'entraînement du générateur de code
-
-Un fichier JSONL, un exemple par ligne :
-
-```json
-{"prompt": "écris une fonction qui inverse une chaîne", "code": "def inverser(s):\n    return s[::-1]"}
-```
-
-Le fichier `data/code_pairs.jsonl` fourni (30 exemples) sert uniquement à
-valider la chaîne complète. Remplacez-le par votre propre corpus — des
-milliers de paires minimum pour un début de généralisation.
-
-### Générer les vecteurs automatiquement via un LLM (`generate_dataset.py`)
-
-Plutôt que de rédiger les paires à la main, `generate_dataset.py` les fait
-produire par un LLM, en deux phases : le modèle génère d'abord des **prompts**
-(énoncés de tâches variés, par catégorie), puis le **code** correspondant à
-chaque prompt. La sortie est écrite dans le fichier lu par `main.py` et validée
-avec son propre `CodePairDataset`.
-
-Deux fournisseurs sont pris en charge via `--provider` :
-
-- **`anthropic`** (défaut) — API Claude, sorties structurées natives.
-  Clé : `ANTHROPIC_API_KEY` (ou `ant auth login`). Modèle : `claude-opus-4-8`.
-- **`deepseek`** — API DeepSeek (compatible OpenAI), mode JSON.
-  Clé : `DEEPSEEK_API_KEY`. Modèle : `deepseek-chat`.
-
-```bash
-# Claude (défaut)
-export ANTHROPIC_API_KEY=sk-ant-...          # ou : ant auth login
-python generate_dataset.py --num 300         # ajoute 300 paires à data/code_pairs.jsonl
-
-# DeepSeek
-export DEEPSEEK_API_KEY=sk-...
-python generate_dataset.py --provider deepseek --num 300
-
-# Autres options
-python generate_dataset.py --num 40 --language "JavaScript" --output data/js_pairs.jsonl
-python generate_dataset.py --dry-run --num 20   # teste toute la chaîne SANS API ni clé
-python main.py train-code --data data/code_pairs.jsonl   # entraîne sur les vecteurs produits
-```
-
-Points clés :
-
-- **Deux fournisseurs interchangeables** (Claude, DeepSeek) derrière une seule
-  interface — même format de sortie quel que soit le fournisseur.
-
-- **Connecté dynamiquement à `main.py`** : même fichier de sortie (`CODE_DATA`),
-  respect de la contrainte de longueur (`MAX_CODE_LEN`), validation finale via
-  `CodePairDataset`.
-- **Sorties structurées** (schéma Pydantic) : sorties structurées natives côté
-  Claude, mode JSON côté DeepSeek, avec parsing tolérant (retrait des balises
-  ``` et des sauts de ligne littéraux que certains modèles émettent).
-- **Reprise et déduplication** : `--append` (défaut) reprend le fichier existant
-  et ignore les prompts déjà présents ; écriture ligne par ligne (un crash
-  conserve le progrès).
-- **Robustesse** : nouvelles tentatives automatiques du SDK sur 429/5xx, un échec
-  de génération n'interrompt pas le lot, les paires trop longues sont écartées
-  (comptées, pas tronquées silencieusement).
-- **`--dry-run`** : générateur factice hors-ligne pour valider la chaîne complète
-  sans clé d'API.
-
-Modèle par défaut : `claude-opus-4-8` (anthropic) ou `deepseek-chat` (deepseek),
-modifiable avec `--model`.
-
-## Détails techniques
-
-- Tokenisation **byte-level** partagée (aucun vocabulaire à télécharger),
-  tokens spéciaux `PAD/BOS/SEP/EOS`.
-- L'encodeur de texte (transformer 2 couches) est entraîné conjointement avec
-  le VAE en phase 1, puis gelé pour la phase 2.
-- Le générateur de code est un transformer décodeur maison avec **cache KV** :
-  au lieu de recalculer l'attention sur tout le préfixe à chaque token,
-  `sample_code` amorce le cache une fois sur le prompt puis n'encode que le
-  nouveau token à chaque pas — décodage en O(n) au lieu de O(n²). L'équivalence
-  exacte avec le recalcul complet (écart ~1e-6) est vérifiée par les tests.
-- **Export ONNX du générateur de code avec cache KV** (`export-code-onnx`) : le
-  graphe est un *pas de décodage* qui expose le cache en entrées (`past_k/v_i`)
-  et sorties (`present_k/v_i`) par couche, avec `input_ids`, `position_ids` et
-  un masque additif. Un seul graphe gère l'amorçage (past de longueur 0) et les
-  pas incrémentaux (une seule position), grâce aux axes dynamiques. L'attention
-  est recalculée explicitement (matmul + softmax) pour un export robuste. La
-  génération sous onnxruntime (`generate-code-onnx`) est vérifiée **identique**
-  au décodage PyTorch en greedy.
-- Les latents sont **normalisés par canal** (statistiques stockées dans le
-  checkpoint) avant le flow matching, pour partir d'un bruit N(0,1) cohérent.
-- **EMA** (decay 0,999) sur le réseau de drift, utilisée pour l'export et la
-  génération.
-- Checkpoints à écriture **atomique**, reprise automatique phase/époque.
-- Export ONNX (opset 18) vérifié par comparaison PyTorch/onnxruntime en
-  batch > 1.
-
-## Support SVG (`svg_fit.py`)
-
-Vectorisation d'image en **SVG** par **rendu différentiable + distance à
-l'image** (approche « differentiable vector graphics », en PyTorch pur, sans
-diffvg) :
-
-1. une image SVG est paramétrée par N ellipses colorées (centre, rayons,
-   rotation, couleur, opacité) + un fond ;
-2. un **rasteriseur différentiable** rend ces primitives en pixels (couverture
-   douce + compositing source-over), donc les gradients traversent le rendu ;
-3. on **entraîne** les primitives pour **minimiser la distance (MSE)** avec une
-   image cible ;
-4. on exporte un vrai fichier `.svg` (ouvrable dans un navigateur) + un aperçu
-   PNG du rendu.
-
-La cible peut être :
-
-```bash
-# Cible de démonstration synthétique
-python svg_fit.py --shapes 60 --steps 500
-
-# Un fichier image quelconque
-python svg_fit.py --target photo.png --shapes 80 --out out.svg
-
-# Une image produite par le générateur du pipeline (« l'image générée »)
-python svg_fit.py --from-prompt "une photo de chat" --shapes 60
-
-# Un SVG GÉNÉRÉ PAR UN LLM (Claude ou DeepSeek), rasterisé puis appris
-export DEEPSEEK_API_KEY=sk-...
-python svg_fit.py --from-llm-svg "un soleil au-dessus de collines" --provider deepseek
-
-# Un SVG existant comme référence (hors-ligne)
-python svg_fit.py --llm-svg-file dessin.svg --shapes 60
-```
-
-**Entraînement à partir du SVG du LLM + vérification de proximité.** Avec
-`--from-llm-svg`, le LLM produit un document SVG (contraint aux primitives
-simples `rect`/`circle`/`ellipse`/`polygon`/`line` pour rester rasterisable), on
-le rasterise en image cible, on entraîne notre SVG dessus, puis on **vérifie que
-l'image de notre SVG est proche de celle du SVG du LLM** — rapport `MSE` et
-`PSNR` (dB) avec un verdict `PROCHE ✓`. Le rasteriseur utilise `cairosvg` s'il
-est installé (support complet, `path` inclus), sinon un rasteriseur minimal via
-PIL.
-
-## Limites (honnêtes)
-
-- Les images sont conditionnées sur des captions synthétiques construites à
-  partir des classes CIFAR-10 : les prompts efficaces sont ceux qui
-  ressemblent aux templates d'entraînement (« une photo de chat », « un
-  camion », ...). Ce n'est pas un modèle text-to-image généraliste.
-- Le générateur de code entraîné *from scratch* sur 30 exemples **mémorise**
-  plutôt qu'il ne généralise. Pour un vrai assistant de code, partez d'un
-  modèle pré-entraîné et faites du fine-tuning ; ce dépôt fournit la chaîne
-  complète (données → entraînement → sampling) à petite échelle.
-
-## Entraînement sur Vast.ai (`scripts/vast_manager.py`)
-
-Un gestionnaire complet permet de louer une instance GPU Vast.ai, déployer le
-dépôt, lancer l'entraînement dans `tmux`, suivre les logs et rapatrier les
-checkpoints et modèles ONNX :
-
-```bash
-# 1. Rechercher et louer une instance GPU (nécessite vastai CLI configuré)
-python3 scripts/vast_manager.py search --min-vram 12 --max-price 0.30
-python3 scripts/vast_manager.py create <OFFER_ID> --disk 30
-python3 scripts/vast_manager.py instances
-
-# 2. Déployer le code et installer les dépendances sur l'instance
-python3 scripts/vast_manager.py deploy
-
-# 3. Lancer l'entraînement en arrière-plan (tmux)
-python3 scripts/vast_manager.py train --mode image
-# ou : python3 scripts/vast_manager.py train --mode code -- --epochs 100
-# ou : python3 scripts/vast_manager.py train --mode riscv
-# ou : python3 scripts/vast_manager.py train --mode both
-
-# 4. Suivre l'état, les logs et rapatrier les artefacts (vast_outputs/)
-python3 scripts/vast_manager.py status
-python3 scripts/vast_manager.py logs -f
-python3 scripts/vast_manager.py pull
-python3 scripts/vast_manager.py watch --interval 300 --mode image
-python3 scripts/vast_manager.py test-emu --prompt "rv64: add two integers a + b" --a0 4 --a1 5
-```
-
-## Émission binaire RISC-V 32-bit & Émulateur (`riscv_emu.py`, `generate_riscv_dataset.py`)
-
-```bash
-# Construire le corpus (noyaux vérifiés + Hugging Face ronantakizawa/leetcode-assembly)
+# 1. Build the RV64IM dataset (276 pairs)
 python3 generate_riscv_dataset.py --limit 100 --out data/riscv_binary_pairs.jsonl
 
-# Entraîner CodeGenerator sur les octets bruts (4 octets = 1 instruction RV64IM)
+# 2. Train CodeGenerator on raw 4-byte RV64IM instructions
 python3 main.py train-code --data data/riscv_binary_pairs.jsonl --epochs 200
 
-# Générer des instructions 32-bit brutes et les exécuter dans l'émulateur
+# 3. Fine-tune with KL-anchored REINFORCE using RV64Emulator rewards
+python3 main.py train-riscv-rl --data data/riscv_binary_pairs.jsonl --epochs 5
+
+# 4. Generate and execute RV64IM machine code
 python3 main.py generate-riscv --prompt "rv64: add two integers a + b" --a0 4 --a1 5
-python3 riscv_emu.py test
 ```
+
+### Image Generation, Code ONNX & DiffSVG
+
+```bash
+python3 main.py train-image
+python3 main.py generate-image --prompt "une photo de chat" --n 8
+python3 main.py export-code-onnx
+python3 main.py generate-code-onnx --prompt "écris une fonction fibonacci" --seed 0
+python3 svg_fit.py --shapes 60 --steps 500
+```
+
+---
+
+## Review & Proposed Enhancements
+
+1. **Checkpoint Synchronization**: `vast_outputs/code_checkpoint.pth` contains the 193-epoch trained model (loss `0.000375`, 16/16 kernel tests passing), whereas the root `code_checkpoint.pth` is an older epoch-1 checkpoint. Adding a `--ckpt` CLI argument to `generate-riscv` and `export-code-onnx` (or copying `vast_outputs/code_checkpoint.pth` to `code_checkpoint.pth` and re-exporting `wwebtvmedia_code_generator.onnx`) will prevent CLI inference from loading the under-trained checkpoint.
+2. **Multi-Input RL Reward**: `train_riscv_rl` currently evaluates candidate programs on a single input pair `(a0=7, a1=3)`, which can reward constant-returning shortcuts. Evaluating across 3–5 randomized test vectors `(a0, a1)` per task will prevent reward hacking.
+3. **4-Byte Alignment & Epilogue Constraint**: Because `CodeGenerator` operates at byte-level (`VOCAB_SIZE=260`), decoding can emit unaligned lengths or premature `0x00` bytes. Enforcing 4-byte alignment and stopping cleanly on `ret` (`0x67 0x80 0x00 0x00`) during sampling will reduce illegal-instruction traps.
+4. **32-bit Word / Subword Tokenization**: Replacing byte-level tokens with 16-bit halfword or 32-bit instruction-field tokens would cut sequence length by 2×–4× and eliminate invalid opcode alignment errors.
