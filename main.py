@@ -947,9 +947,10 @@ def generate_riscv(prompt, a0=0, a1=0, temperature=0.2, top_k=20,
 
 
 def train_riscv_rl(data_path="data/riscv_binary_pairs.jsonl", epochs=5,
-                   lr=5e-5, max_new=64, max_items=32, temperature=0.7,
+                   lr=1e-5, max_new=64, max_items=32, temperature=0.35,
                    ckpt_path=None):
-    """Apprentissage par renforcement (REINFORCE) guidé par RV64Emulator."""
+    """Apprentissage par renforcement (REINFORCE + ancre KL) guidé par RV64Emulator."""
+    import copy
     from riscv_emu import RV64Emulator
 
     torch.manual_seed(SEED)
@@ -976,9 +977,15 @@ def train_riscv_rl(data_path="data/riscv_binary_pairs.jsonl", epochs=5,
         model.load_state_dict(ckpt["model_state"])
         print(f"RL : checkpoint chargé depuis '{ckpt_target}' ({len(tasks)} tâches).")
 
+    ref_model = copy.deepcopy(model).eval()
+    for p in ref_model.parameters():
+        p.requires_grad_(False)
+
     opt = optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
     baseline = 0.0
     max_new = max(4, max_new - (max_new % 4))
+    best_exact = -1
+    best_state = copy.deepcopy(model.state_dict())
 
     for epoch in range(epochs):
         model.train()
@@ -989,16 +996,23 @@ def train_riscv_rl(data_path="data/riscv_binary_pairs.jsonl", epochs=5,
             prefix = [BOS] + text_to_ids(prompt)[: MAX_CODE_LEN // 2] + [SEP]
             cur = torch.tensor([prefix], dtype=torch.long, device=DEVICE)
             caches = None
-            log_probs, entropies, gen_tokens = [], [], []
+            ref_caches = None
+            log_probs, kl_terms, gen_tokens = [], [], []
 
             for step in range(max_new):
                 inp = cur if caches is None else cur[:, -1:]
                 logits, caches = model(inp, caches=caches, use_cache=True)
+                with torch.no_grad():
+                    ref_logits, ref_caches = ref_model(inp, caches=ref_caches, use_cache=True)
                 next_logits = logits[0, -1] / max(temperature, 1e-4)
                 dist = torch.distributions.Categorical(logits=next_logits)
+                ref_log_probs = F.log_softmax(ref_logits[0, -1] / max(temperature, 1e-4), dim=-1)
+                cur_log_probs = F.log_softmax(next_logits, dim=-1)
+                kl = (cur_log_probs.exp() * (cur_log_probs - ref_log_probs)).sum()
+
                 tok = dist.sample()
                 log_probs.append(dist.log_prob(tok))
-                entropies.append(dist.entropy())
+                kl_terms.append(kl)
                 tok_id = tok.item()
                 if tok_id == EOS:
                     break
@@ -1009,15 +1023,16 @@ def train_riscv_rl(data_path="data/riscv_binary_pairs.jsonl", epochs=5,
 
             raw = bytes(b - BYTE_OFFSET for b in gen_tokens if b >= BYTE_OFFSET)
             raw = raw[: len(raw) - (len(raw) % 4)]
+            non_empty = len(raw) >= 4
             if len(raw) < 4 or raw[-4:] != b"\x67\x80\x00\x00":
                 raw = raw + b"\x67\x80\x00\x00"
 
             res = emu.run(raw, a0=7, a1=3)
-            if res.ok and res.mcause is None and res.exit_a0 == expected_a0:
+            if non_empty and res.ok and res.mcause is None and res.exit_a0 == expected_a0:
                 reward = 1.0
                 exacts += 1
-            elif res.ok and res.mcause is None:
-                reward = 0.2
+            elif non_empty and res.ok and res.mcause is None:
+                reward = 0.0
             else:
                 reward = -0.5
 
@@ -1025,8 +1040,8 @@ def train_riscv_rl(data_path="data/riscv_binary_pairs.jsonl", epochs=5,
             if log_probs:
                 advantage = reward - baseline
                 lp_sum = torch.stack(log_probs).sum()
-                ent_mean = torch.stack(entropies).mean()
-                loss = -(lp_sum * advantage) - 0.01 * ent_mean
+                kl_mean = torch.stack(kl_terms).mean()
+                loss = -(lp_sum * advantage) + 0.1 * kl_mean
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
                 nn.utils.clip_grad_norm_(model.parameters(), GRAD_CLIP)
@@ -1035,9 +1050,12 @@ def train_riscv_rl(data_path="data/riscv_binary_pairs.jsonl", epochs=5,
 
         avg_r = sum(rewards) / max(1, len(rewards))
         print(f"RL Epoch {epoch + 1}/{epochs} | reward={avg_r:.3f} | exact={exacts}/{len(rewards)}")
+        if exacts >= best_exact:
+            best_exact = exacts
+            best_state = copy.deepcopy(model.state_dict())
 
-    atomic_save({"model_state": model.state_dict(), "epoch": epochs, "rl": True}, ckpt_target)
-    print(f"RL terminé, checkpoint sauvegardé : {ckpt_target}")
+    atomic_save({"model_state": best_state, "epoch": epochs, "rl": True}, ckpt_target)
+    print(f"RL terminé, meilleur checkpoint sauvegardé ({best_exact} exact) : {ckpt_target}")
     return ckpt_target
 
 

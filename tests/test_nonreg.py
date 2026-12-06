@@ -10,7 +10,7 @@ import torch
 
 import generate_riscv_dataset
 import main
-from riscv_emu import run_rv64, self_test
+from riscv_emu import RV64Emulator, compile_c_to_rv64_bin, run_rv64, self_test
 
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -47,6 +47,26 @@ class TestRiscvEmulatorNonReg(unittest.TestCase):
                 self.assertTrue(res.ok, msg=res.error)
                 self.assertIsNone(res.mcause)
                 self.assertEqual(res.exit_a0, expected)
+
+    def test_illegal_instruction_and_step_limit(self):
+        trap_res = run_rv64(b"\x00\x00\x00\x00", backend="python")
+        self.assertFalse(trap_res.ok)
+        self.assertEqual(trap_res.mcause, 2)
+
+        # jal x0, 0 (infinite self-loop) -> hits max_steps
+        loop_emu = RV64Emulator(max_steps=20)
+        loop_res = loop_emu.run(b"\x6f\x00\x00\x00")
+        self.assertFalse(loop_res.ok)
+
+    def test_compile_recursive_c_kernels(self):
+        c_src = (
+            "long fib(long n) { return n <= 1 ? n : fib(n - 1) + fib(n - 2); }\n"
+            "long f(long n) { return fib(n); }"
+        )
+        raw = compile_c_to_rv64_bin(c_src, march="rv64im", opt="-O2")
+        res = run_rv64(raw, a0=9, backend="python")
+        self.assertTrue(res.ok, msg=res.error)
+        self.assertEqual(res.exit_a0, 34)
 
 
 class TestRiscvLLMAndRLNonReg(unittest.TestCase):
@@ -97,6 +117,17 @@ class TestRiscvDatasetNonReg(unittest.TestCase):
             self.assertGreater(len(raw), 0)
             self.assertEqual(len(raw) % 4, 0, msg=f"Unaligned code on line {idx + 1}")
 
+    def test_recursive_cot_generation(self):
+        entries = generate_riscv_dataset.build_recursive_cot_entries(
+            max_depth=2, max_bytes=512, max_entries=12
+        )
+        self.assertGreaterEqual(len(entries), 9)
+        for row in entries:
+            self.assertTrue(row["prompt"].startswith("rv64 cot:"))
+            raw = bytes.fromhex(row["bin_hex"])
+            self.assertEqual(len(raw) % 4, 0)
+            self.assertLessEqual(len(raw), 512)
+
 
 class TestCodeGeneratorNonReg(unittest.TestCase):
     """Non-regression tests for CodeGenerator forward pass and KV-cache."""
@@ -117,6 +148,24 @@ class TestCodeGeneratorNonReg(unittest.TestCase):
         self.assertEqual(full_logits.shape, (1, 4, main.VOCAB_SIZE))
         self.assertTrue(torch.allclose(full_logits, cached_logits, atol=1e-5))
 
+    def test_proactive_generate_riscv_retries_on_trap(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ckpt = os.path.join(tmpdir, "dummy.pth")
+            model = main.CodeGenerator().to("cpu")
+            torch.save({"model_state": model.state_dict()}, ckpt)
+
+            bad_raw = b"\x00\x00\x00\x00"
+            good_raw = bytes.fromhex("1305a00267800000")
+            orig_ckpt = main.CODE_CKPT
+            try:
+                main.CODE_CKPT = ckpt
+                with mock.patch.object(main, "sample_binary", side_effect=[bad_raw, good_raw]) as m_samp:
+                    out = main.generate_riscv("rv64: return constant 42", max_retries=3, backend="python")
+                self.assertEqual(out, good_raw)
+                self.assertEqual(m_samp.call_count, 2)
+            finally:
+                main.CODE_CKPT = orig_ckpt
+
 
 class TestTrainedInferenceNonReg(unittest.TestCase):
     """Non-regression tests for trained checkpoint RISC-V inference."""
@@ -134,6 +183,18 @@ class TestTrainedInferenceNonReg(unittest.TestCase):
             ("rv64: add two integers a + b", 4, 5, 9),
             ("rv64: subtract b from a", 10, 3, 7),
             ("rv64: multiply a by b", 6, 7, 42),
+            ("rv64: integer divide a by b", 20, 4, 5),
+            ("rv64: modulo a % b", 23, 5, 3),
+            ("rv64: max of two integers", 3, 9, 9),
+            ("rv64: min of two integers", 3, 9, 3),
+            ("rv64: abs value of a", -13, 0, 13),
+            ("rv64: square of a", 9, 0, 81),
+            ("rv64: sum 1 to n", 10, 0, 55),
+            ("rv64: factorial of n", 5, 0, 120),
+            ("rv64: fibonacci n", 7, 0, 13),
+            ("rv64: gcd of a and b", 48, 18, 6),
+            ("rv64 cot: base n<=1 return 1; else return n * rec(n-1)", 6, 0, 720),
+            ("rv64 cot: base b==0 return a; else return rec(b, a%b)", 84, 30, 6),
         ]
         for prompt, a0, a1, expected in cases:
             with self.subTest(prompt=prompt):
