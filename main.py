@@ -55,7 +55,7 @@ PAD, BOS, SEP, EOS = 0, 1, 2, 3
 BYTE_OFFSET = 4
 VOCAB_SIZE = 256 + BYTE_OFFSET
 MAX_PROMPT_LEN = 64          # longueur (fixe) des prompts côté image
-MAX_CODE_LEN = 512           # longueur max prompt+code côté code
+MAX_CODE_LEN = 1024          # longueur max prompt+code côté code (~250 insns RV64)
 
 # Générateur d'images
 LATENT_CHANNELS = 4
@@ -75,9 +75,9 @@ ONNX_PATH = "wwebtvmedia_image_generator.onnx"
 SAMPLES_PATH = "samples_grid.png"
 
 # Générateur de code
-CODE_DIM = 256
+CODE_DIM = 384
 CODE_HEADS = 8
-CODE_LAYERS = 4
+CODE_LAYERS = 6
 CODE_EPOCHS = 100
 CODE_BATCH = 16
 LR_CODE = 3e-4
@@ -611,16 +611,30 @@ class CausalSelfAttention(nn.Module):
         return self.proj(out), new_kv
 
 
+class SwiGLU(nn.Module):
+    """Feed-forward SwiGLU : silu(w1(x)) * w3(x) -> w2(...)."""
+
+    def __init__(self, dim, hidden=None):
+        super().__init__()
+        hidden = hidden or int(dim * 8 / 3)
+        hidden = ((hidden + 63) // 64) * 64
+        self.w1 = nn.Linear(dim, hidden, bias=False)
+        self.w3 = nn.Linear(dim, hidden, bias=False)
+        self.w2 = nn.Linear(hidden, dim, bias=False)
+
+    def forward(self, x):
+        return self.w2(F.silu(self.w1(x)) * self.w3(x))
+
+
 class DecoderBlock(nn.Module):
-    """Bloc décodeur pré-norm : attention causale + feed-forward."""
+    """Bloc décodeur pré-norm : attention causale + SwiGLU."""
 
     def __init__(self, dim, heads, dropout=0.1):
         super().__init__()
         self.norm1 = nn.LayerNorm(dim)
         self.attn = CausalSelfAttention(dim, heads, dropout)
         self.norm2 = nn.LayerNorm(dim)
-        self.ff = nn.Sequential(nn.Linear(dim, dim * 4), nn.GELU(),
-                                nn.Linear(dim * 4, dim))
+        self.ff = SwiGLU(dim)
         self.drop = nn.Dropout(dropout)
 
     def forward(self, x, attn_mask=None, past_kv=None, use_cache=False):
@@ -631,32 +645,44 @@ class DecoderBlock(nn.Module):
 
 
 class CodeGenerator(nn.Module):
-    """Transformer décodeur byte-level : prompt -> code (autorégressif).
+    """Transformer décodeur byte-level : prompt -> code/binaire (autorégressif).
 
-    forward(ids)                       -> logits            (entraînement)
-    forward(ids, use_cache=True)       -> logits, caches    (amorçage du cache)
-    forward(ids, caches=..., use_cache=True) -> logits, caches  (pas incrémental)
-
-    Le cache clé/valeur évite de recalculer l'attention sur tout le préfixe à
-    chaque token généré : le décodage passe de O(n²) à O(n).
+    Améliorations : SwiGLU, poids liés (tok <-> head), initialisation résiduelle
+    mise à l'échelle. Compatible 100% avec ONNXCodeGenerator (cache KV).
     """
 
     def __init__(self, vocab=VOCAB_SIZE, dim=CODE_DIM, heads=CODE_HEADS,
-                 layers=CODE_LAYERS, max_len=MAX_CODE_LEN):
+                 layers=CODE_LAYERS, max_len=MAX_CODE_LEN, dropout=0.1):
         super().__init__()
         self.max_len = max_len
         self.tok = nn.Embedding(vocab, dim, padding_idx=PAD)
-        self.pos = nn.Parameter(torch.zeros(1, max_len, dim))
+        self.pos = nn.Parameter(torch.empty(1, max_len, dim))
+        self.emb_drop = nn.Dropout(dropout)
         self.blocks = nn.ModuleList(
-            [DecoderBlock(dim, heads) for _ in range(layers)])
+            [DecoderBlock(dim, heads, dropout=dropout) for _ in range(layers)])
         self.norm = nn.LayerNorm(dim)
-        self.head = nn.Linear(dim, vocab)
+        self.head = nn.Linear(dim, vocab, bias=False)
+        self.head.weight = self.tok.weight  # weight tying
+        self._init_weights(layers)
+
+    def _init_weights(self, layers):
+        nn.init.normal_(self.tok.weight, std=0.02)
+        with torch.no_grad():
+            self.tok.weight[PAD].zero_()
+        nn.init.normal_(self.pos, std=0.02)
+        resid_std = 0.02 / math.sqrt(2 * layers)
+        for blk in self.blocks:
+            nn.init.normal_(blk.attn.qkv.weight, std=0.02)
+            nn.init.normal_(blk.attn.proj.weight, std=resid_std)
+            nn.init.normal_(blk.ff.w1.weight, std=0.02)
+            nn.init.normal_(blk.ff.w3.weight, std=0.02)
+            nn.init.normal_(blk.ff.w2.weight, std=resid_std)
 
     def forward(self, ids, caches=None, use_cache=False):
         B, T = ids.shape
         past_len = 0 if caches is None else caches[0][0].size(2)
         positions = torch.arange(past_len, past_len + T, device=ids.device)
-        h = self.tok(ids) + self.pos[:, positions]
+        h = self.emb_drop(self.tok(ids) + self.pos[:, positions])
 
         attn_mask = None
         if caches is None and T > 1:
@@ -696,8 +722,12 @@ class CodePairDataset(Dataset):
                 if not line:
                     continue
                 item = json.loads(line)
+                if "bin_hex" in item:
+                    payload = [b + BYTE_OFFSET for b in bytes.fromhex(item["bin_hex"])]
+                else:
+                    payload = text_to_ids(item["code"])
                 seq = ([BOS] + text_to_ids(item["prompt"]) + [SEP]
-                       + text_to_ids(item["code"]) + [EOS])[:max_len]
+                       + payload + [EOS])[:max_len]
                 if SEP not in seq or seq.index(SEP) >= len(seq) - 1:
                     skipped += 1
                     continue
@@ -738,13 +768,27 @@ def train_code(data_path=CODE_DATA, epochs=CODE_EPOCHS, batch_size=CODE_BATCH,
                         collate_fn=collate_code)
 
     model = CodeGenerator().to(DEVICE)
+    n_params = sum(p.numel() for p in model.parameters())
+    print(f"CodeGenerator : {n_params / 1e6:.2f}M paramètres (dim={CODE_DIM}, layers={CODE_LAYERS}, ctx={MAX_CODE_LEN}).")
     start_epoch = 0
-    opt = optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
+    opt = optim.AdamW(model.parameters(), lr=lr, betas=(0.9, 0.95), weight_decay=0.05)
+    warmup = max(1, epochs // 10)
+    sched = optim.lr_scheduler.SequentialLR(
+        opt,
+        schedulers=[
+            optim.lr_scheduler.LinearLR(opt, start_factor=0.1, total_iters=warmup),
+            optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs - warmup), eta_min=lr * 0.05),
+        ],
+        milestones=[warmup],
+    )
+    scaler = torch.amp.GradScaler("cuda", enabled=USE_AMP)
     if os.path.exists(CODE_CKPT):
         print(f"Checkpoint trouvé ('{CODE_CKPT}'), restauration...")
         ckpt = torch.load(CODE_CKPT, map_location=DEVICE, weights_only=True)
         model.load_state_dict(ckpt["model_state"])
         opt.load_state_dict(ckpt["opt_state"])
+        if "sched_state" in ckpt:
+            sched.load_state_dict(ckpt["sched_state"])
         start_epoch = ckpt["epoch"] + 1
 
     model.train()
@@ -753,19 +797,24 @@ def train_code(data_path=CODE_DATA, epochs=CODE_EPOCHS, batch_size=CODE_BATCH,
         pbar = tqdm(loader, desc=f"Code {epoch + 1}/{epochs}")
         for ids, labels in pbar:
             ids, labels = ids.to(DEVICE), labels.to(DEVICE)
-            logits = model(ids)
-            loss = F.cross_entropy(
-                logits[:, :-1].reshape(-1, VOCAB_SIZE),
-                labels[:, 1:].reshape(-1), ignore_index=-100)
             opt.zero_grad(set_to_none=True)
-            loss.backward()
+            with torch.amp.autocast("cuda", enabled=USE_AMP):
+                logits = model(ids)
+                loss = F.cross_entropy(
+                    logits[:, :-1].reshape(-1, VOCAB_SIZE),
+                    labels[:, 1:].reshape(-1), ignore_index=-100)
+            scaler.scale(loss).backward()
+            scaler.unscale_(opt)
             nn.utils.clip_grad_norm_(model.parameters(), GRAD_CLIP)
-            opt.step()
+            scaler.step(opt)
+            scaler.update()
             total += loss.item()
             count += 1
-            pbar.set_postfix(loss=f"{total / count:.4f}")
+            pbar.set_postfix(loss=f"{total / count:.4f}", lr=f"{opt.param_groups[0]['lr']:.1e}")
+        sched.step()
         atomic_save({"model_state": model.state_dict(),
                      "opt_state": opt.state_dict(),
+                     "sched_state": sched.state_dict(),
                      "epoch": epoch}, CODE_CKPT)
     print(f"Entraînement code terminé, checkpoint : {CODE_CKPT}")
     if IN_COLAB:
@@ -773,14 +822,12 @@ def train_code(data_path=CODE_DATA, epochs=CODE_EPOCHS, batch_size=CODE_BATCH,
 
 
 @torch.no_grad()
-def sample_code(model, prompt, max_new=400, temperature=0.8, top_k=40):
-    """Décodage autorégressif avec cache KV : le préfixe (prompt) n'est encodé
-    qu'une fois, puis chaque token n'attend que les clés/valeurs en cache."""
+def _sample_ids(model, prompt, max_new=400, temperature=0.8, top_k=40):
+    """Décodage autorégressif avec cache KV : retourne les IDs générés."""
     model.eval()
     ids = [BOS] + text_to_ids(prompt)[: MAX_CODE_LEN // 2] + [SEP]
     x = torch.tensor([ids], dtype=torch.long, device=DEVICE)
 
-    # Amorçage : un seul passage sur tout le prompt, on remplit le cache.
     logits, caches = model(x, use_cache=True)
     generated = []
     for _ in range(max_new):
@@ -794,9 +841,28 @@ def sample_code(model, prompt, max_new=400, temperature=0.8, top_k=40):
         if next_id.item() == EOS:
             break
         generated.append(next_id.item())
-        # Pas incrémental : on ne passe QUE le nouveau token + le cache.
         logits, caches = model(next_id, caches=caches, use_cache=True)
-    return ids_to_text(generated)
+    return generated
+
+
+@torch.no_grad()
+def sample_code(model, prompt, max_new=400, temperature=0.8, top_k=40):
+    """Décodage autorégressif texte avec cache KV."""
+    return ids_to_text(_sample_ids(model, prompt, max_new=max_new,
+                                     temperature=temperature, top_k=top_k))
+
+
+@torch.no_grad()
+def sample_binary(model, prompt, max_new=512, temperature=0.2, top_k=20, append_ret=True):
+    """Décodage autorégressif d'octets bruts (instructions 32-bit RV64)."""
+    max_new = max_new - (max_new % 4)
+    gen = _sample_ids(model, prompt, max_new=max_new,
+                      temperature=temperature, top_k=top_k)
+    raw = bytes(b - BYTE_OFFSET for b in gen if b >= BYTE_OFFSET)
+    raw = raw[: len(raw) - (len(raw) % 4)]
+    if append_ret and (len(raw) < 4 or raw[-4:] != b"\x67\x80\x00\x00"):
+        raw = raw + b"\x67\x80\x00\x00"
+    return raw
 
 
 def generate_code(prompt, temperature=0.8, top_k=40):
@@ -809,6 +875,27 @@ def generate_code(prompt, temperature=0.8, top_k=40):
     code = sample_code(model, prompt, temperature=temperature, top_k=top_k)
     print(f"# Prompt : {prompt}\n{'-' * 60}\n{code}")
     return code
+
+
+def generate_riscv(prompt, a0=0, a1=0, temperature=0.2, top_k=20,
+                   run_emu=True, backend="auto"):
+    """Émet des mots 32-bit RV64IM bruts et les exécute dans l'émulateur."""
+    from riscv_emu import disassemble_rv64, run_rv64
+
+    if not os.path.exists(CODE_CKPT):
+        raise SystemExit(
+            f"'{CODE_CKPT}' introuvable : lancez d'abord `python main.py train-code --data data/riscv_binary_pairs.jsonl`.")
+    model = CodeGenerator().to(DEVICE)
+    model.load_state_dict(torch.load(CODE_CKPT, map_location=DEVICE,
+                                     weights_only=True)["model_state"])
+    raw = sample_binary(model, prompt, temperature=temperature, top_k=top_k)
+    print(f"# Prompt : {prompt}\n# Bytes ({len(raw)}): {raw.hex()}")
+    print(disassemble_rv64(raw))
+    if run_emu and raw:
+        res = run_rv64(raw, a0=a0, a1=a1, backend=backend)
+        print(f"# Emulator ({res.backend}): ok={res.ok} a0={res.exit_a0} "
+              f"cycles={res.cycles} mcause={res.mcause} error={res.error!r}")
+    return raw
 
 
 # --- EXPORT ONNX DU GÉNÉRATEUR DE CODE (avec cache KV) ---
@@ -1079,6 +1166,16 @@ def main():
     p.add_argument("--temperature", type=float, default=0.8)
     p.add_argument("--top-k", type=int, default=40)
 
+    p = sub.add_parser("generate-riscv",
+                       help="Émet des instructions RV64 32-bit brutes et les teste")
+    p.add_argument("--prompt", required=True)
+    p.add_argument("--a0", type=int, default=0)
+    p.add_argument("--a1", type=int, default=0)
+    p.add_argument("--temperature", type=float, default=0.2)
+    p.add_argument("--top-k", type=int, default=20)
+    p.add_argument("--backend", choices=["auto", "python", "qemu"], default="auto")
+    p.add_argument("--no-emu", action="store_true")
+
     sub.add_parser("export-onnx", help="Exporte le générateur d'images en ONNX")
     sub.add_parser("export-code-onnx",
                    help="Exporte le générateur de code en ONNX (cache KV)")
@@ -1099,6 +1196,10 @@ def main():
         generate_images(args.prompt, n_per_prompt=args.n, out_path=args.out)
     elif args.cmd == "generate-code":
         generate_code(args.prompt, args.temperature, args.top_k)
+    elif args.cmd == "generate-riscv":
+        generate_riscv(args.prompt, a0=args.a0, a1=args.a1,
+                       temperature=args.temperature, top_k=args.top_k,
+                       run_emu=not args.no_emu, backend=args.backend)
     elif args.cmd == "export-onnx":
         export_onnx()
     elif args.cmd == "export-code-onnx":

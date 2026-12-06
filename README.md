@@ -234,3 +234,46 @@ PIL.
   plutôt qu'il ne généralise. Pour un vrai assistant de code, partez d'un
   modèle pré-entraîné et faites du fine-tuning ; ce dépôt fournit la chaîne
   complète (données → entraînement → sampling) à petite échelle.
+
+## Entraînement sur Vast.ai (`scripts/vast_manager.py`)
+
+Un gestionnaire complet permet de louer une instance GPU Vast.ai, déployer le
+dépôt, lancer l'entraînement dans `tmux`, suivre les logs et rapatrier les
+checkpoints et modèles ONNX :
+
+```bash
+# 1. Rechercher et louer une instance GPU (nécessite vastai CLI configuré)
+python3 scripts/vast_manager.py search --min-vram 12 --max-price 0.30
+python3 scripts/vast_manager.py create <OFFER_ID> --disk 30
+python3 scripts/vast_manager.py instances
+
+# 2. Déployer le code et installer les dépendances sur l'instance
+python3 scripts/vast_manager.py deploy
+
+# 3. Lancer l'entraînement en arrière-plan (tmux)
+python3 scripts/vast_manager.py train --mode image
+# ou : python3 scripts/vast_manager.py train --mode code -- --epochs 100
+# ou : python3 scripts/vast_manager.py train --mode riscv
+# ou : python3 scripts/vast_manager.py train --mode both
+
+# 4. Suivre l'état, les logs et rapatrier les artefacts (vast_outputs/)
+python3 scripts/vast_manager.py status
+python3 scripts/vast_manager.py logs -f
+python3 scripts/vast_manager.py pull
+python3 scripts/vast_manager.py watch --interval 300 --mode image
+python3 scripts/vast_manager.py test-emu --prompt "rv64: add two integers a + b" --a0 4 --a1 5
+```
+
+## Émission binaire RISC-V 32-bit & Émulateur (`riscv_emu.py`, `generate_riscv_dataset.py`)
+
+```bash
+# Construire le corpus (noyaux vérifiés + Hugging Face ronantakizawa/leetcode-assembly)
+python3 generate_riscv_dataset.py --limit 100 --out data/riscv_binary_pairs.jsonl
+
+# Entraîner CodeGenerator sur les octets bruts (4 octets = 1 instruction RV64IM)
+python3 main.py train-code --data data/riscv_binary_pairs.jsonl --epochs 200
+
+# Générer des instructions 32-bit brutes et les exécuter dans l'émulateur
+python3 main.py generate-riscv --prompt "rv64: add two integers a + b" --a0 4 --a1 5
+python3 riscv_emu.py test
+```

@@ -6,6 +6,9 @@ data/*.tar.gz
 *.pth
 *.onnx
 *.png
+dump_*.tar.gz
+logs/
+vast_outputs/
 
 # Secrets (clé d'API + URL du LLM)
 .env
