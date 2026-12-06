@@ -715,6 +715,7 @@ class CodePairDataset(Dataset):
 
     def __init__(self, path, max_len=MAX_CODE_LEN):
         self.samples = []
+        self.is_binary = False
         skipped = 0
         with open(path, encoding="utf-8") as f:
             for line in f:
@@ -723,6 +724,7 @@ class CodePairDataset(Dataset):
                     continue
                 item = json.loads(line)
                 if "bin_hex" in item:
+                    self.is_binary = True
                     payload = [b + BYTE_OFFSET for b in bytes.fromhex(item["bin_hex"])]
                 else:
                     payload = text_to_ids(item["code"])
@@ -791,6 +793,15 @@ def train_code(data_path=CODE_DATA, epochs=CODE_EPOCHS, batch_size=CODE_BATCH,
             sched.load_state_dict(ckpt["sched_state"])
         start_epoch = ckpt["epoch"] + 1
 
+    best_loss = float("inf")
+    eval_every = max(1, epochs // 10)
+    probe_cases = [
+        ("rv64: return constant 42", 0, 0, 42),
+        ("rv64: add two integers a + b", 4, 5, 9),
+        ("rv64: subtract b from a", 10, 3, 7),
+        ("rv64: multiply a by b", 6, 7, 42),
+    ]
+
     model.train()
     for epoch in range(start_epoch, epochs):
         total, count = 0.0, 0
@@ -812,10 +823,31 @@ def train_code(data_path=CODE_DATA, epochs=CODE_EPOCHS, batch_size=CODE_BATCH,
             count += 1
             pbar.set_postfix(loss=f"{total / count:.4f}", lr=f"{opt.param_groups[0]['lr']:.1e}")
         sched.step()
-        atomic_save({"model_state": model.state_dict(),
+        avg_loss = total / max(1, count)
+        ckpt_data = {"model_state": model.state_dict(),
                      "opt_state": opt.state_dict(),
                      "sched_state": sched.state_dict(),
-                     "epoch": epoch}, CODE_CKPT)
+                     "epoch": epoch,
+                     "loss": avg_loss}
+        atomic_save(ckpt_data, CODE_CKPT)
+        if avg_loss < best_loss:
+            best_loss = avg_loss
+            atomic_save(ckpt_data, CODE_CKPT.replace(".pth", "_best.pth"))
+
+        if dataset.is_binary and ((epoch + 1) % eval_every == 0 or epoch + 1 == epochs):
+            from riscv_emu import run_rv64
+            model.eval()
+            passed = 0
+            for p_txt, a0, a1, expected in probe_cases:
+                raw = sample_binary(model, p_txt, temperature=0.1, top_k=1)
+                res = run_rv64(raw, a0=a0, a1=a1, backend="python")
+                if res.ok and res.exit_a0 == expected:
+                    passed += 1
+            model.train()
+            print(f"[Proactive Emu Probe @ epoch {epoch + 1}] {passed}/{len(probe_cases)} passed (loss={avg_loss:.4f})")
+            if avg_loss < 1e-4 and passed == len(probe_cases):
+                print("Convergence proactive atteinte (loss < 1e-4 et 100% probe), arrêt anticipé.")
+                break
     print(f"Entraînement code terminé, checkpoint : {CODE_CKPT}")
     if IN_COLAB:
         files.download(CODE_CKPT)
@@ -878,8 +910,8 @@ def generate_code(prompt, temperature=0.8, top_k=40):
 
 
 def generate_riscv(prompt, a0=0, a1=0, temperature=0.2, top_k=20,
-                   run_emu=True, backend="auto"):
-    """Émet des mots 32-bit RV64IM bruts et les exécute dans l'émulateur."""
+                   run_emu=True, backend="auto", max_retries=4):
+    """Émet des mots 32-bit RV64IM bruts avec vérification/retry proactif."""
     from riscv_emu import disassemble_rv64, run_rv64
 
     if not os.path.exists(CODE_CKPT):
@@ -888,14 +920,30 @@ def generate_riscv(prompt, a0=0, a1=0, temperature=0.2, top_k=20,
     model = CodeGenerator().to(DEVICE)
     model.load_state_dict(torch.load(CODE_CKPT, map_location=DEVICE,
                                      weights_only=True)["model_state"])
-    raw = sample_binary(model, prompt, temperature=temperature, top_k=top_k)
-    print(f"# Prompt : {prompt}\n# Bytes ({len(raw)}): {raw.hex()}")
-    print(disassemble_rv64(raw))
-    if run_emu and raw:
+
+    attempts = max(1, max_retries if run_emu else 1)
+    best_raw, best_res = b"", None
+    for attempt in range(attempts):
+        cur_k = 1 if attempt == 1 and top_k != 1 else top_k
+        cur_temp = min(0.8, temperature + 0.15 * max(0, attempt - 1))
+        raw = sample_binary(model, prompt, temperature=cur_temp, top_k=cur_k)
+        best_raw = raw
+        if not run_emu or not raw:
+            break
         res = run_rv64(raw, a0=a0, a1=a1, backend=backend)
-        print(f"# Emulator ({res.backend}): ok={res.ok} a0={res.exit_a0} "
-              f"cycles={res.cycles} mcause={res.mcause} error={res.error!r}")
-    return raw
+        best_res = res
+        if res.ok and res.mcause is None:
+            if attempt > 0:
+                print(f"# [Proactive retry #{attempt}] OK")
+            break
+        print(f"# [Proactive retry {attempt + 1}/{attempts}] emu failed (mcause={res.mcause}, err={res.error!r})")
+
+    print(f"# Prompt : {prompt}\n# Bytes ({len(best_raw)}): {best_raw.hex()}")
+    print(disassemble_rv64(best_raw))
+    if run_emu and best_raw and best_res is not None:
+        print(f"# Emulator ({best_res.backend}): ok={best_res.ok} a0={best_res.exit_a0} "
+              f"cycles={best_res.cycles} mcause={best_res.mcause} error={best_res.error!r}")
+    return best_raw
 
 
 # --- EXPORT ONNX DU GÉNÉRATEUR DE CODE (avec cache KV) ---
@@ -1174,6 +1222,8 @@ def main():
     p.add_argument("--temperature", type=float, default=0.2)
     p.add_argument("--top-k", type=int, default=20)
     p.add_argument("--backend", choices=["auto", "python", "qemu"], default="auto")
+    p.add_argument("--retries", type=int, default=4,
+                   help="Tentatives proactives si l'émulateur échoue")
     p.add_argument("--no-emu", action="store_true")
 
     sub.add_parser("export-onnx", help="Exporte le générateur d'images en ONNX")
@@ -1199,7 +1249,8 @@ def main():
     elif args.cmd == "generate-riscv":
         generate_riscv(args.prompt, a0=args.a0, a1=args.a1,
                        temperature=args.temperature, top_k=args.top_k,
-                       run_emu=not args.no_emu, backend=args.backend)
+                       run_emu=not args.no_emu, backend=args.backend,
+                       max_retries=args.retries)
     elif args.cmd == "export-onnx":
         export_onnx()
     elif args.cmd == "export-code-onnx":
