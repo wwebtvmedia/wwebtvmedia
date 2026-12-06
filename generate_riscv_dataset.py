@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import time
 import urllib.error
@@ -255,6 +256,167 @@ def build_recursive_cot_entries(
     return entries[:max_entries]
 
 
+LLM_REQUESTS: List[Tuple[str, str]] = [
+    ("rv64 llm: count trailing zeros of a", "Write a standalone C function `long f(unsigned long a)` that returns the number of trailing zero bits in a (64 if a == 0), using only loops/bitwise ops."),
+    ("rv64 llm: reverse bits of 32-bit integer a", "Write a standalone C function `long f(unsigned long a)` that reverses the lower 32 bits of a and returns the result."),
+    ("rv64 llm: integer square root of a", "Write a standalone C function `long f(long a)` that returns floor(sqrt(a)) for a >= 0 (0 if a < 0)."),
+    ("rv64 llm: modular exponentiation a^b mod 1000000007", "Write a standalone C function `long f(long a, long b)` that computes (a^b) % 1000000007 for b >= 0 using binary exponentiation."),
+    ("rv64 llm: lcm of two positive integers a and b", "Write a standalone C function `long f(long a, long b)` that computes the least common multiple of a and b."),
+    ("rv64 llm: check if a is prime (1 or 0)", "Write a standalone C function `long f(long a)` that returns 1 if a is prime and 0 otherwise."),
+    ("rv64 llm: next power of two >= a", "Write a standalone C function `long f(long a)` that returns the smallest power of 2 >= a (1 if a <= 1)."),
+    ("rv64 llm: gray code of a", "Write a standalone C function `long f(long a)` that returns a ^ (a >> 1)."),
+    ("rv64 llm: count digits of integer a", "Write a standalone C function `long f(long a)` that returns the number of decimal digits in a (1 if a == 0)."),
+    ("rv64 llm: sum of even numbers up to a", "Write a standalone C function `long f(long a)` that returns the sum of all even integers from 2 up to a."),
+    ("rv64 llm: josephus problem survivor for n=a, k=b", "Write a standalone C function `long f(long a, long b)` that solves the Josephus problem iteratively for n=a people and step k=b (0-indexed)."),
+    ("rv64 llm: hamming distance between a and b", "Write a standalone C function `long f(unsigned long a, unsigned long b)` that returns the Hamming distance (popcount of a ^ b)."),
+]
+
+
+def _load_dotenv(env_path: Path = Path(".env")) -> Dict[str, str]:
+    env: Dict[str, str] = {}
+    if not env_path.exists():
+        return env
+    for line in env_path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        env[k.strip()] = v.strip().strip('"').strip("'")
+    return env
+
+
+def _resolve_llm_config() -> Optional[Dict[str, str]]:
+    """Resolve local (Ollama) or remote (OpenAI-compatible / Anthropic) LLM config."""
+    dotenv = _load_dotenv()
+
+    def _get(key: str, default: str = "") -> str:
+        return os.environ.get(key) or dotenv.get(key, default)
+
+    provider = _get("LLM_PROVIDER").lower()
+    api_key = _get("LLM_API_KEY") or _get("OPENAI_API_KEY") or _get("DEEPSEEK_API_KEY") or _get("ANTHROPIC_API_KEY")
+    base_url = _get("LLM_BASE_URL") or _get("OPENAI_BASE_URL")
+    model = _get("LLM_MODEL")
+
+    if api_key:
+        if not provider:
+            provider = "anthropic" if "anthropic" in base_url else "openai"
+        if provider == "anthropic":
+            return {
+                "provider": "anthropic",
+                "api_key": api_key,
+                "base_url": (base_url or "https://api.anthropic.com").rstrip("/"),
+                "model": model or "claude-3-5-sonnet-latest",
+            }
+        default_url = "https://api.deepseek.com/v1" if provider == "deepseek" else "https://api.openai.com/v1"
+        default_model = "deepseek-coder" if provider == "deepseek" else "gpt-4o-mini"
+        return {
+            "provider": "openai",
+            "api_key": api_key,
+            "base_url": (base_url or default_url).rstrip("/"),
+            "model": model or default_model,
+        }
+
+    # Fallback: check local Ollama server
+    ollama_url = (_get("OLLAMA_HOST") or "http://localhost:11434").rstrip("/")
+    try:
+        with urllib.request.urlopen(f"{ollama_url}/api/tags", timeout=1.5) as resp:
+            tags = json.loads(resp.read().decode("utf-8"))
+        models = [m.get("name") for m in tags.get("models", []) if m.get("name")]
+        if models:
+            return {
+                "provider": "openai",
+                "api_key": "ollama",
+                "base_url": f"{ollama_url}/v1",
+                "model": model or models[0],
+            }
+    except Exception:
+        pass
+    return None
+
+
+def _extract_c_code(text: str) -> str:
+    m = re.search(r"```(?:c|cpp)?\s*\n(.*?)```", text, re.DOTALL | re.IGNORECASE)
+    return (m.group(1) if m else text).strip()
+
+
+def call_llm_for_c(cfg: Dict[str, str], instruction: str) -> str:
+    """Query configured local/remote LLM for a standalone C function."""
+    sys_msg = (
+        "Output ONLY valid standalone C code (no includes, no main, no explanation). "
+        "Define `long f(...)` as the first function so it compiles with `riscv64-unknown-elf-gcc -march=rv64im -O2`."
+    )
+    if cfg["provider"] == "anthropic":
+        payload = {
+            "model": cfg["model"],
+            "max_tokens": 512,
+            "system": sys_msg,
+            "messages": [{"role": "user", "content": instruction}],
+        }
+        headers = {
+            "x-api-key": cfg["api_key"],
+            "anthropic-version": "2023-06-01",
+            "Content-Type": "application/json",
+        }
+        url = f"{cfg['base_url']}/v1/messages"
+        req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        blocks = data.get("content", [])
+        raw_txt = "".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+        return _extract_c_code(raw_txt)
+
+    payload = {
+        "model": cfg["model"],
+        "temperature": 0.2,
+        "max_tokens": 512,
+        "messages": [
+            {"role": "system", "content": sys_msg},
+            {"role": "user", "content": instruction},
+        ],
+    }
+    headers = {
+        "Authorization": f"Bearer {cfg['api_key']}",
+        "Content-Type": "application/json",
+    }
+    url = f"{cfg['base_url']}/chat/completions"
+    req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    content = data["choices"][0]["message"]["content"]
+    return _extract_c_code(content)
+
+
+def build_llm_entries(limit: int, max_bytes: int = 512) -> List[Dict]:
+    """Generate C via local/remote LLM, compile to RV64IM, and verify in RV64Emulator."""
+    if limit <= 0:
+        return []
+    cfg = _resolve_llm_config()
+    if cfg is None:
+        print("No local Ollama or LLM_API_KEY configured in .env; skipping LLM generation.")
+        return []
+
+    emu = RV64Emulator(max_steps=50_000)
+    entries: List[Dict] = []
+    for prompt, instruction in LLM_REQUESTS[:limit]:
+        try:
+            c_src = call_llm_for_c(cfg, instruction)
+            raw = compile_c_to_rv64_bin(c_src, march="rv64im", opt="-O2")
+        except Exception as e:
+            print(f"LLM/compile failed for '{prompt}': {e}")
+            continue
+        if not raw or len(raw) > max_bytes or len(raw) % 4 != 0:
+            continue
+        res = emu.run(raw, a0=7, a1=3)
+        if not res.ok or res.mcause is not None:
+            continue
+        entries.append({
+            "prompt": prompt,
+            "bin_hex": raw.hex(),
+            "source": f"llm:{cfg['model']}",
+        })
+    return entries
+
+
 def build_web_entries(limit: int, opt_filter: Optional[str], max_bytes: int) -> List[Dict]:
     entries: List[Dict] = []
     offset = 0
@@ -319,6 +481,7 @@ def main() -> int:
     p.add_argument("--max-bytes", type=int, default=512, help="Max binary length in bytes (must fit MAX_CODE_LEN)")
     p.add_argument("--cot-limit", type=int, default=120, help="Max recursive Chain-of-Thought kernels to generate")
     p.add_argument("--cot-depth", type=int, default=2, help="Max composition depth for recursive CoT kernels")
+    p.add_argument("--llm-limit", type=int, default=0, help="Max C kernels to synthesize via local/remote LLM")
     p.add_argument("--synthetic-only", action="store_true", help="Only build verified synthetic RV64IM kernels")
     args = p.parse_args()
 
@@ -336,6 +499,11 @@ def main() -> int:
         )
         print(f"Verified {len(cot_entries)} recursive CoT RV64IM kernels in emulator.")
         entries.extend(cot_entries)
+
+    if args.llm_limit > 0:
+        llm_entries = build_llm_entries(args.llm_limit, max_bytes=args.max_bytes)
+        print(f"Compiled & verified {len(llm_entries)} LLM-generated RV64IM kernels in emulator.")
+        entries.extend(llm_entries)
 
     if not args.synthetic_only and args.limit > 0:
         opt_filter = args.opt if args.opt else None

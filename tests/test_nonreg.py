@@ -2,10 +2,13 @@
 
 import json
 import os
+import tempfile
 import unittest
+from unittest import mock
 
 import torch
 
+import generate_riscv_dataset
 import main
 from riscv_emu import run_rv64, self_test
 
@@ -44,6 +47,38 @@ class TestRiscvEmulatorNonReg(unittest.TestCase):
                 self.assertTrue(res.ok, msg=res.error)
                 self.assertIsNone(res.mcause)
                 self.assertEqual(res.exit_a0, expected)
+
+
+class TestRiscvLLMAndRLNonReg(unittest.TestCase):
+    """Non-regression tests for LLM synthesis and REINFORCE RL fine-tuning."""
+
+    def test_llm_synthesis_compile_and_verify_mocked(self):
+        fake_cfg = {"provider": "openai", "api_key": "test", "base_url": "http://mock", "model": "mock-llm"}
+        with mock.patch.object(generate_riscv_dataset, "_resolve_llm_config", return_value=fake_cfg), \
+             mock.patch.object(generate_riscv_dataset, "call_llm_for_c", return_value="long f(long a, long b) { return a + b; }"):
+            entries = generate_riscv_dataset.build_llm_entries(limit=1, max_bytes=512)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["source"], "llm:mock-llm")
+        raw = bytes.fromhex(entries[0]["bin_hex"])
+        self.assertEqual(len(raw) % 4, 0)
+        res = run_rv64(raw, a0=7, a1=3, backend="python")
+        self.assertTrue(res.ok)
+        self.assertEqual(res.exit_a0, 10)
+
+    def test_train_riscv_rl_single_step(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ckpt_out = os.path.join(tmpdir, "rl_test.pth")
+            saved = main.train_riscv_rl(
+                data_path=DATASET_PATH,
+                epochs=1,
+                lr=1e-5,
+                max_new=16,
+                max_items=2,
+                temperature=0.7,
+                ckpt_path=ckpt_out,
+            )
+            self.assertEqual(saved, ckpt_out)
+            self.assertTrue(os.path.exists(ckpt_out))
 
 
 class TestRiscvDatasetNonReg(unittest.TestCase):
@@ -109,6 +144,38 @@ class TestTrainedInferenceNonReg(unittest.TestCase):
                 self.assertTrue(res.ok, msg=res.error)
                 self.assertIsNone(res.mcause)
                 self.assertEqual(res.exit_a0, expected)
+
+
+class TestRiscvLLMAndRLNonReg(unittest.TestCase):
+    """Non-regression tests for LLM synthesis and REINFORCE RL fine-tuning."""
+
+    def test_llm_synthesis_compile_and_verify_mocked(self):
+        fake_cfg = {"provider": "openai", "api_key": "test", "base_url": "http://mock", "model": "mock-llm"}
+        with mock.patch.object(generate_riscv_dataset, "_resolve_llm_config", return_value=fake_cfg), \
+             mock.patch.object(generate_riscv_dataset, "call_llm_for_c", return_value="long f(long a, long b) { return a + b; }"):
+            entries = generate_riscv_dataset.build_llm_entries(limit=1, max_bytes=512)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["source"], "llm:mock-llm")
+        raw = bytes.fromhex(entries[0]["bin_hex"])
+        self.assertEqual(len(raw) % 4, 0)
+        res = run_rv64(raw, a0=7, a1=3, backend="python")
+        self.assertTrue(res.ok)
+        self.assertEqual(res.exit_a0, 10)
+
+    def test_train_riscv_rl_single_step(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ckpt_out = os.path.join(tmpdir, "rl_test.pth")
+            saved = main.train_riscv_rl(
+                data_path=DATASET_PATH,
+                epochs=1,
+                lr=1e-5,
+                max_new=16,
+                max_items=2,
+                temperature=0.7,
+                ckpt_path=ckpt_out,
+            )
+            self.assertEqual(saved, ckpt_out)
+            self.assertTrue(os.path.exists(ckpt_out))
 
 
 if __name__ == "__main__":
