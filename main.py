@@ -984,6 +984,19 @@ def train_riscv_rl(data_path="data/riscv_binary_pairs.jsonl", epochs=5,
     opt = optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
     baseline = 0.0
     max_new = max(4, max_new - (max_new % 4))
+    probe_tasks = tasks[: min(16, len(tasks))]
+
+    def _eval_greedy():
+        model.eval()
+        ok = 0
+        for p_txt, exp_a0 in probe_tasks:
+            raw_g = sample_binary(model, p_txt, max_new=max_new, temperature=0.1, top_k=1)
+            r_g = emu.run(raw_g, a0=7, a1=3)
+            if r_g.ok and r_g.mcause is None and r_g.exit_a0 == exp_a0:
+                ok += 1
+        return ok
+
+    init_greedy = _eval_greedy() if os.path.exists(ckpt_target) else 0
     best_exact = -1
     best_state = copy.deepcopy(model.state_dict())
 
@@ -1054,8 +1067,14 @@ def train_riscv_rl(data_path="data/riscv_binary_pairs.jsonl", epochs=5,
             best_exact = exacts
             best_state = copy.deepcopy(model.state_dict())
 
+    model.load_state_dict(best_state)
+    final_greedy = _eval_greedy()
+    if os.path.exists(ckpt_target) and final_greedy < init_greedy:
+        print(f"RL garde-fou : greedy {final_greedy}/{len(probe_tasks)} < initial {init_greedy}/{len(probe_tasks)}, conservation du checkpoint initial.")
+        return ckpt_target
+
     atomic_save({"model_state": best_state, "epoch": epochs, "rl": True}, ckpt_target)
-    print(f"RL terminé, meilleur checkpoint sauvegardé ({best_exact} exact) : {ckpt_target}")
+    print(f"RL terminé, meilleur checkpoint sauvegardé ({best_exact} exact, greedy {final_greedy}/{len(probe_tasks)}) : {ckpt_target}")
     return ckpt_target
 
 
