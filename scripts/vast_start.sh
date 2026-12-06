@@ -29,7 +29,7 @@ case "$MODE" in
         CMD="python3 -u main.py train-code $EXTRA_ARGS"
         ;;
     riscv)
-        CMD="python3 -u generate_riscv_dataset.py --limit 200 --out data/riscv_binary_pairs.jsonl && python3 -u main.py train-code --data data/riscv_binary_pairs.jsonl --epochs 200 $EXTRA_ARGS && python3 -u riscv_emu.py test"
+        CMD="python3 -u generate_riscv_dataset.py --limit 200 --scale 1000 --workers 8 --out data/riscv_binary_pairs.jsonl && python3 -u main.py train-code --data data/riscv_binary_pairs.jsonl --epochs 200 --rl-epochs 5 $EXTRA_ARGS && python3 -u riscv_emu.py test"
         ;;
     both)
         CMD="python3 -u main.py train-image && python3 -u main.py train-code"

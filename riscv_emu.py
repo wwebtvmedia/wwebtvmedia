@@ -23,7 +23,7 @@ import struct
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 ARENA_BASE = 0x8010_0000
 ARENA_SIZE = 0x0001_0000  # 64 KB RWX
@@ -53,6 +53,12 @@ def s64(val: int) -> int:
 
 def s32(val: int) -> int:
     return sext(val, 32)
+
+
+def _trunc_div(a: int, b: int) -> int:
+    """Exact integer division truncated toward zero (avoids float64 >2^53 precision loss)."""
+    q = abs(a) // abs(b)
+    return -q if (a < 0) ^ (b < 0) else q
 
 
 def _find_tool(candidates: List[str]) -> Optional[str]:
@@ -152,6 +158,14 @@ def disassemble_rv64(code_bytes: bytes) -> str:
         return res.stdout if res.returncode == 0 else res.stderr
 
 
+_OPCODE_NAMES = {
+    0x37: "LUI", 0x17: "AUIPC", 0x6F: "JAL", 0x67: "JALR",
+    0x63: "BRANCH", 0x03: "LOAD", 0x23: "STORE", 0x13: "OP-IMM",
+    0x1B: "OP-IMM-32", 0x33: "OP", 0x3B: "OP-32", 0x0F: "FENCE",
+    0x73: "SYSTEM",
+}
+
+
 @dataclass
 class ExecResult:
     ok: bool
@@ -163,6 +177,8 @@ class ExecResult:
     error: str = ""
     regs: List[int] = field(default_factory=list)
     backend: str = "python-rv64im"
+    trace: List[Dict[str, Any]] = field(default_factory=list)
+    opcode_hist: Dict[str, int] = field(default_factory=dict)
 
 
 class RV64Emulator:
@@ -195,7 +211,8 @@ class RV64Emulator:
         buf[off:off + size] = (val & ((1 << (8 * size)) - 1)).to_bytes(size, "little")
 
     def run(self, code_bytes: bytes, a0: int = 0, a1: int = 0, a2: int = 0,
-            append_ret: bool = True) -> ExecResult:
+            append_ret: bool = True, trace: bool = False,
+            trace_limit: int = 200) -> ExecResult:
         if len(code_bytes) % 4 != 0:
             return ExecResult(
                 ok=False, exit_a0=0, cycles=0, mcause=2, mepc=ARENA_BASE,
@@ -219,39 +236,69 @@ class RV64Emulator:
         self.regs[11] = u64(a1)       # a1
         self.regs[12] = u64(a2)       # a2
         self.pc = ARENA_BASE
+        trace_log: List[Dict[str, Any]] = []
+        hist: Dict[str, int] = {}
 
         for step in range(1, self.max_steps + 1):
             if self.pc == RET_SENTINEL:
-                return ExecResult(ok=True, exit_a0=s64(self.regs[10]), cycles=step - 1, regs=list(self.regs))
+                return ExecResult(
+                    ok=True, exit_a0=s64(self.regs[10]), cycles=step - 1,
+                    regs=list(self.regs), trace=trace_log, opcode_hist=hist,
+                )
 
+            cur_pc = self.pc
             try:
-                insn = self.read_u(self.pc, 4, execute=True)
+                insn = self.read_u(cur_pc, 4, execute=True)
             except PermissionError as exc:
                 return ExecResult(
                     ok=False, exit_a0=0, cycles=step, mcause=1,
-                    mepc=self.pc, mtval=self.pc, error=str(exc), regs=list(self.regs),
+                    mepc=cur_pc, mtval=cur_pc, error=str(exc),
+                    regs=list(self.regs), trace=trace_log, opcode_hist=hist,
                 )
+
+            if trace:
+                op_name = _OPCODE_NAMES.get(insn & 0x7F, f"0x{insn & 0x7F:02x}")
+                hist[op_name] = hist.get(op_name, 0) + 1
 
             try:
                 halted = self._step(insn)
             except ValueError as exc:
                 return ExecResult(
                     ok=False, exit_a0=0, cycles=step, mcause=2,
-                    mepc=self.pc, mtval=insn, error=str(exc), regs=list(self.regs),
+                    mepc=cur_pc, mtval=insn, error=str(exc),
+                    regs=list(self.regs), trace=trace_log, opcode_hist=hist,
                 )
             except PermissionError as exc:
                 return ExecResult(
                     ok=False, exit_a0=0, cycles=step, mcause=5,
-                    mepc=self.pc, mtval=insn, error=str(exc), regs=list(self.regs),
+                    mepc=cur_pc, mtval=insn, error=str(exc),
+                    regs=list(self.regs), trace=trace_log, opcode_hist=hist,
                 )
 
             self.regs[0] = 0
+            if trace and len(trace_log) < trace_limit:
+                rd = (insn >> 7) & 0x1F
+                trace_log.append({
+                    "cycle": step,
+                    "pc": cur_pc,
+                    "insn": insn,
+                    "op": _OPCODE_NAMES.get(insn & 0x7F, f"0x{insn & 0x7F:02x}"),
+                    "rd": rd,
+                    "rd_val": s64(self.regs[rd]),
+                    "a0": s64(self.regs[10]),
+                    "a1": s64(self.regs[11]),
+                    "next_pc": self.pc,
+                })
             if halted:
-                return ExecResult(ok=True, exit_a0=s64(self.regs[10]), cycles=step, regs=list(self.regs))
+                return ExecResult(
+                    ok=True, exit_a0=s64(self.regs[10]), cycles=step,
+                    regs=list(self.regs), trace=trace_log, opcode_hist=hist,
+                )
 
         return ExecResult(
             ok=False, exit_a0=0, cycles=self.max_steps, mcause=7,
-            mepc=self.pc, mtval=0, error="Watchdog timeout (max_steps exceeded)", regs=list(self.regs),
+            mepc=self.pc, mtval=0, error="Watchdog timeout (max_steps exceeded)",
+            regs=list(self.regs), trace=trace_log, opcode_hist=hist,
         )
 
     def _step(self, insn: int) -> bool:
@@ -387,7 +434,7 @@ class RV64Emulator:
                 elif funct3 == 3:
                     self.regs[rd] = u64((r1 * r2) >> 64)
                 elif funct3 == 4:
-                    self.regs[rd] = u64(-1 if r2 == 0 else (- (1 << 63) if sr1 == -(1 << 63) and sr2 == -1 else int(sr1 / sr2)))
+                    self.regs[rd] = u64(-1 if r2 == 0 else (-(1 << 63) if sr1 == -(1 << 63) and sr2 == -1 else _trunc_div(sr1, sr2)))
                 elif funct3 == 5:
                     self.regs[rd] = MASK64 if r2 == 0 else u64(r1 // r2)
                 elif funct3 == 6:
@@ -396,7 +443,7 @@ class RV64Emulator:
                     elif sr1 == -(1 << 63) and sr2 == -1:
                         self.regs[rd] = 0
                     else:
-                        q = int(sr1 / sr2)
+                        q = _trunc_div(sr1, sr2)
                         self.regs[rd] = u64(sr1 - q * sr2)
                 elif funct3 == 7:
                     self.regs[rd] = r1 if r2 == 0 else u64(r1 % r2)
@@ -430,11 +477,11 @@ class RV64Emulator:
                 if funct3 == 0:
                     self.regs[rd] = u64(s32(sw1 * sw2))
                 elif funct3 == 4:
-                    self.regs[rd] = u64(-1 if w2 == 0 else s32(int(sw1 / sw2)))
+                    self.regs[rd] = u64(-1 if w2 == 0 else s32(_trunc_div(sw1, sw2)))
                 elif funct3 == 5:
                     self.regs[rd] = MASK64 if w2 == 0 else u64(s32(w1 // w2))
                 elif funct3 == 6:
-                    self.regs[rd] = u64(s32(w1)) if w2 == 0 else u64(s32(sw1 - int(sw1 / sw2) * sw2))
+                    self.regs[rd] = u64(s32(w1)) if w2 == 0 else u64(s32(sw1 - _trunc_div(sw1, sw2) * sw2))
                 elif funct3 == 7:
                     self.regs[rd] = u64(s32(w1)) if w2 == 0 else u64(s32(w1 % w2))
                 else:
@@ -502,12 +549,13 @@ def run_qemu_rv64(code_bytes: bytes, a0: int = 0, a1: int = 0) -> ExecResult:
 
 
 def run_rv64(code_bytes: bytes, a0: int = 0, a1: int = 0, backend: str = "auto",
-             max_steps: int = 50_000) -> ExecResult:
+             max_steps: int = 50_000, trace: bool = False,
+             trace_limit: int = 200) -> ExecResult:
     """Execute raw 32-bit RV64IM instruction bytes using the requested backend."""
     if backend == "qemu":
         return run_qemu_rv64(code_bytes, a0=a0, a1=a1)
     emu = RV64Emulator(max_steps=max_steps)
-    return emu.run(code_bytes, a0=a0, a1=a1)
+    return emu.run(code_bytes, a0=a0, a1=a1, trace=trace, trace_limit=trace_limit)
 
 
 def self_test() -> bool:

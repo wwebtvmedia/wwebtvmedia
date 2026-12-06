@@ -19,8 +19,10 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import os
+import random
 import re
 import time
 import urllib.error
@@ -473,6 +475,172 @@ def build_web_entries(limit: int, opt_filter: Optional[str], max_bytes: int) -> 
     return entries
 
 
+def build_algo_and_mailbox_entries(max_bytes: int = 512) -> List[Dict]:
+    """Compile and verify algorithmic, bit-manipulation, and mailbox-memory RV64IM C kernels."""
+    specs = [
+        ("rv64: popcount of a", "long f(long a) { unsigned long x = (unsigned long)a; long c = 0; while (x) { c += (x & 1UL); x >>= 1; } return c; }", 0x55, 0),
+        ("rv64: is power of two", "long f(long a) { return (a > 0 && (a & (a - 1)) == 0) ? 1 : 0; }", 16, 0),
+        ("rv64: count trailing zeros of a", "long f(long a) { if (a == 0) return 64; unsigned long x = (unsigned long)a; long c = 0; while ((x & 1UL) == 0) { x >>= 1; c++; } return c; }", 24, 0),
+        ("rv64: parity of a", "long f(long a) { unsigned long x = (unsigned long)a; long p = 0; while (x) { p ^= (x & 1UL); x >>= 1; } return p; }", 7, 0),
+        ("rv64: sign of integer a", "long f(long a) { return (a > 0) - (a < 0); }", -9, 0),
+        ("rv64: absolute difference |a - b|", "long f(long a, long b) { return a >= b ? a - b : b - a; }", 3, 10),
+        ("rv64: clamp a between 0 and b", "long f(long a, long b) { if (a < 0) return 0; if (a > b) return b; return a; }", 15, 10),
+        ("rv64: lcm of a and b", "long f(long a, long b) { if (a == 0 || b == 0) return 0; long x = a, y = b; while (y) { long t = x % y; x = y; y = t; } return (a / x) * b; }", 12, 18),
+        ("rv64: is_prime a", "long f(long a) { if (a < 2) return 0; for (long d = 2; d * d <= a; d++) { if (a % d == 0) return 0; } return 1; }", 17, 0),
+        ("rv64: integer sqrt of a", "long f(long a) { if (a <= 0) return 0; long r = 0; while ((r + 1) * (r + 1) <= a) r++; return r; }", 50, 0),
+        ("rv64: sum of decimal digits of a", "long f(long a) { if (a < 0) a = -a; long s = 0; while (a > 0) { s += a % 10; a /= 10; } return s; }", 1234, 0),
+        ("rv64: count decimal digits of a", "long f(long a) { if (a == 0) return 1; if (a < 0) a = -a; long c = 0; while (a > 0) { c++; a /= 10; } return c; }", 9081, 0),
+        ("rv64: modular power (a^b) mod 1000000007", "long f(long a, long b) { long mod = 1000000007L; long res = 1; a %= mod; while (b > 0) { if (b & 1) res = (res * a) % mod; a = (a * a) % mod; b >>= 1; } return res; }", 2, 10),
+        ("rv64: triangular number n*(n+1)/2", "long f(long a) { return a <= 0 ? 0 : (a * (a + 1)) / 2; }", 10, 0),
+        ("rv64: bitwise xor of a and b", "long f(long a, long b) { return a ^ b; }", 12, 10),
+        ("rv64: bitwise and of a and b", "long f(long a, long b) { return a & b; }", 12, 10),
+        ("rv64: bitwise or of a and b", "long f(long a, long b) { return a | b; }", 12, 10),
+        ("rv64: shift left a << (b & 63)", "long f(long a, long b) { return a << (b & 63); }", 3, 4),
+        ("rv64: arithmetic shift right a >> (b & 63)", "long f(long a, long b) { return a >> (b & 63); }", -32, 2),
+        ("rv64: mailbox write and read sum at 0x81000000", "long f(long a, long b) { volatile long *m = (volatile long *)0x81000000UL; m[0] = a; m[1] = b; return m[0] + m[1]; }", 11, 22),
+        ("rv64: mailbox array 4-element sum", "long f(long a, long b) { volatile long *m = (volatile long *)0x81000000UL; m[0] = a; m[1] = b; m[2] = a + b; m[3] = a * b; long s = 0; for (int i = 0; i < 4; i++) s += m[i]; return s; }", 3, 4),
+        ("rv64: mailbox dot product of (a,b) and (b,a)", "long f(long a, long b) { volatile long *m = (volatile long *)0x81000000UL; m[0] = a; m[1] = b; m[2] = b; m[3] = a; return m[0] * m[2] + m[1] * m[3]; }", 5, 6),
+    ]
+    emu = RV64Emulator(max_steps=50_000)
+    entries: List[Dict] = []
+    for prompt, c_src, test_a0, test_a1 in specs:
+        for opt in ("-O2", "-Os"):
+            try:
+                raw = compile_c_to_rv64_bin(c_src, march="rv64im", opt=opt)
+            except Exception:
+                continue
+            if not raw or len(raw) > max_bytes or len(raw) % 4 != 0:
+                continue
+            res = emu.run(raw, a0=test_a0, a1=test_a1)
+            if not res.ok or res.mcause is not None:
+                continue
+            p_full = prompt if opt == "-O2" else f"{prompt} ({opt})"
+            entries.append({
+                "prompt": p_full,
+                "bin_hex": raw.hex(),
+                "source": f"algo-c:{opt}",
+            })
+    return entries
+
+
+def _compile_and_verify_spec(spec: Tuple[str, str, str, int]) -> Optional[Dict]:
+    """Compile a C kernel spec and verify it across multiple RV64Emulator inputs."""
+    prompt, c_src, opt, max_bytes = spec
+    try:
+        raw = compile_c_to_rv64_bin(c_src, march="rv64im", opt=opt)
+    except Exception:
+        return None
+    if not raw or len(raw) > max_bytes or len(raw) % 4 != 0:
+        return None
+    emu = RV64Emulator(max_steps=50_000)
+    for ta0, ta1 in ((7, 3), (0, 0), (12, 5)):
+        res = emu.run(raw, a0=ta0, a1=ta1)
+        if not res.ok or res.mcause is not None:
+            return None
+    return {
+        "prompt": prompt,
+        "bin_hex": raw.hex(),
+        "source": f"scaled-c:{opt}",
+    }
+
+
+def build_scaled_c_entries(
+    target_count: int = 1000,
+    opt_levels: Tuple[str, ...] = ("-O2", "-Os", "-O1"),
+    max_bytes: int = 512,
+    seed: int = 42,
+    workers: int = 8,
+) -> List[Dict]:
+    """Generate a large, emulator-verified RV64IM corpus via parameterized C templates."""
+    if target_count <= 0:
+        return []
+    rng = random.Random(seed)
+    candidates: List[Tuple[str, str, str, int]] = []
+    seen_prompts = set()
+    # Over-sample slightly to account for any deduplication or size-filtered binaries
+    pool_size = max(target_count + 32, int(target_count * 1.25))
+    attempts, max_attempts = 0, pool_size * 10
+
+    while len(candidates) < pool_size and attempts < max_attempts:
+        attempts += 1
+        family = rng.randrange(4)
+        opt = rng.choice(opt_levels)
+        opt_tag = "" if opt == "-O2" else f" ({opt})"
+
+        if family == 0:  # Affine / polynomial / bilinear expressions
+            sub = rng.randrange(3)
+            if sub == 0:
+                c1, c2, c0 = rng.randint(1, 15), rng.randint(1, 15), rng.randint(-64, 64)
+                prompt = f"rv64: compute {c1}*a + {c2}*b + ({c0}){opt_tag}"
+                c_src = f"long f(long a, long b) {{ return {c1}L * a + {c2}L * b + ({c0}L); }}"
+            elif sub == 1:
+                c2, c1, c0 = rng.randint(1, 7), rng.randint(-9, 9), rng.randint(-32, 32)
+                prompt = f"rv64: polynomial {c2}*a*a + ({c1})*a + ({c0}){opt_tag}"
+                c_src = f"long f(long a) {{ return {c2}L * a * a + ({c1}L) * a + ({c0}L); }}"
+            else:
+                k1, k2 = rng.randint(-16, 16), rng.randint(-16, 16)
+                prompt = f"rv64: product (a + ({k1})) * (b + ({k2})){opt_tag}"
+                c_src = f"long f(long a, long b) {{ return (a + ({k1}L)) * (b + ({k2}L)); }}"
+
+        elif family == 1:  # Bitwise / shift / mask combinations
+            sub = rng.randrange(2)
+            if sub == 0:
+                k1 = rng.randint(1, 255)
+                m2 = rng.choice([0xF, 0x1F, 0x3F, 0x7F, 0xFF])
+                prompt = f"rv64: bitwise (a ^ {k1}) + (b & 0x{m2:x}){opt_tag}"
+                c_src = f"long f(long a, long b) {{ return (a ^ {k1}L) + (b & 0x{m2:x}L); }}"
+            else:
+                s1 = rng.randint(1, 7)
+                k1 = rng.randint(1, 63)
+                prompt = f"rv64: shift ((unsigned long)a >> {s1}) + (b * {k1}){opt_tag}"
+                c_src = f"long f(long a, long b) {{ return (long)(((unsigned long)a >> {s1}) + (unsigned long)(b * {k1}L)); }}"
+
+        elif family == 2:  # Bounded loops & parameterized sequences
+            sub = rng.randrange(2)
+            if sub == 0:
+                k1, k2 = rng.randint(1, 9), rng.randint(-5, 12)
+                prompt = f"rv64: bounded sum i=1..clamp(a,0,32) of {k1}*i + ({k2}){opt_tag}"
+                c_src = (
+                    "long f(long a) { if (a <= 0) return 0; if (a > 32) a = 32; "
+                    f"long s = 0; for (long i = 1; i <= a; i++) s += {k1}L * i + ({k2}L); return s; }}"
+                )
+            else:
+                s0, s1 = rng.randint(0, 5), rng.randint(1, 7)
+                prompt = f"rv64: generalized fibonacci(a) with seeds ({s0}, {s1}){opt_tag}"
+                c_src = (
+                    f"long f(long a) {{ if (a <= 0) return {s0}L; if (a == 1) return {s1}L; "
+                    "if (a > 40) a = 40; "
+                    f"long x = {s0}L, y = {s1}L; for (long i = 2; i <= a; i++) {{ long t = x + y; x = y; y = t; }} return y; }}"
+                )
+
+        else:  # Mailbox array kernels at 0x81000000
+            w0, w1, w2 = rng.randint(1, 7), rng.randint(1, 7), rng.randint(1, 5)
+            prompt = f"rv64: mailbox weighted sum {w0}*a + {w1}*b + {w2}*(a+b){opt_tag}"
+            c_src = (
+                "long f(long a, long b) { volatile long *m = (volatile long *)0x81000000UL; "
+                f"m[0] = a; m[1] = b; m[2] = a + b; return {w0}L * m[0] + {w1}L * m[1] + {w2}L * m[2]; }}"
+            )
+
+        if prompt in seen_prompts:
+            continue
+        seen_prompts.add(prompt)
+        candidates.append((prompt, c_src, opt, max_bytes))
+
+    entries: List[Dict] = []
+    seen_hex = set()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        for item in pool.map(_compile_and_verify_spec, candidates):
+            if item is None:
+                continue
+            if item["bin_hex"] in seen_hex:
+                continue
+            seen_hex.add(item["bin_hex"])
+            entries.append(item)
+            if len(entries) >= target_count:
+                break
+    return entries
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description="Build RISC-V 32-bit binary dataset JSONL")
     p.add_argument("--out", default="data/riscv_binary_pairs.jsonl")
@@ -482,6 +650,8 @@ def main() -> int:
     p.add_argument("--cot-limit", type=int, default=120, help="Max recursive Chain-of-Thought kernels to generate")
     p.add_argument("--cot-depth", type=int, default=2, help="Max composition depth for recursive CoT kernels")
     p.add_argument("--llm-limit", type=int, default=0, help="Max C kernels to synthesize via local/remote LLM")
+    p.add_argument("--scale", type=int, default=0, help="Generate N additional parameterized C kernels in parallel")
+    p.add_argument("--workers", type=int, default=8, help="Parallel compiler workers for --scale")
     p.add_argument("--synthetic-only", action="store_true", help="Only build verified synthetic RV64IM kernels")
     args = p.parse_args()
 
@@ -490,6 +660,10 @@ def main() -> int:
 
     entries = build_synthetic_entries()
     print(f"Verified {len(entries)} synthetic RV64IM kernels in emulator.")
+
+    algo_entries = build_algo_and_mailbox_entries(max_bytes=args.max_bytes)
+    print(f"Verified {len(algo_entries)} algorithmic/mailbox RV64IM kernels in emulator.")
+    entries.extend(algo_entries)
 
     if args.cot_limit > 0:
         cot_entries = build_recursive_cot_entries(
@@ -504,6 +678,15 @@ def main() -> int:
         llm_entries = build_llm_entries(args.llm_limit, max_bytes=args.max_bytes)
         print(f"Compiled & verified {len(llm_entries)} LLM-generated RV64IM kernels in emulator.")
         entries.extend(llm_entries)
+
+    if args.scale > 0:
+        scaled_entries = build_scaled_c_entries(
+            target_count=args.scale,
+            max_bytes=args.max_bytes,
+            workers=args.workers,
+        )
+        print(f"Compiled & verified {len(scaled_entries)} scaled RV64IM kernels in emulator.")
+        entries.extend(scaled_entries)
 
     if not args.synthetic_only and args.limit > 0:
         opt_filter = args.opt if args.opt else None

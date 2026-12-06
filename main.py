@@ -761,8 +761,9 @@ def collate_code(batch):
 
 
 def train_code(data_path=CODE_DATA, epochs=CODE_EPOCHS, batch_size=CODE_BATCH,
-               lr=LR_CODE):
+               lr=LR_CODE, ckpt_path=None, rl_epochs=0):
     torch.manual_seed(SEED)
+    ckpt_target = ckpt_path or CODE_CKPT
     print(f"Appareil : {DEVICE}")
     dataset = CodePairDataset(data_path)
     print(f"{len(dataset)} paires (prompt, code) chargées depuis '{data_path}'.")
@@ -773,6 +774,7 @@ def train_code(data_path=CODE_DATA, epochs=CODE_EPOCHS, batch_size=CODE_BATCH,
     n_params = sum(p.numel() for p in model.parameters())
     print(f"CodeGenerator : {n_params / 1e6:.2f}M paramètres (dim={CODE_DIM}, layers={CODE_LAYERS}, ctx={MAX_CODE_LEN}).")
     start_epoch = 0
+    best_loss = float("inf")
     opt = optim.AdamW(model.parameters(), lr=lr, betas=(0.9, 0.95), weight_decay=0.05)
     warmup = max(1, epochs // 10)
     sched = optim.lr_scheduler.SequentialLR(
@@ -784,16 +786,15 @@ def train_code(data_path=CODE_DATA, epochs=CODE_EPOCHS, batch_size=CODE_BATCH,
         milestones=[warmup],
     )
     scaler = torch.amp.GradScaler("cuda", enabled=USE_AMP)
-    if os.path.exists(CODE_CKPT):
-        print(f"Checkpoint trouvé ('{CODE_CKPT}'), restauration...")
-        ckpt = torch.load(CODE_CKPT, map_location=DEVICE, weights_only=True)
+    if os.path.exists(ckpt_target):
+        print(f"Checkpoint trouvé ('{ckpt_target}'), restauration...")
+        ckpt = torch.load(ckpt_target, map_location=DEVICE, weights_only=True)
         model.load_state_dict(ckpt["model_state"])
         opt.load_state_dict(ckpt["opt_state"])
         if "sched_state" in ckpt:
             sched.load_state_dict(ckpt["sched_state"])
         start_epoch = ckpt["epoch"] + 1
-
-    best_loss = float("inf")
+        best_loss = ckpt.get("best_loss", ckpt.get("loss", float("inf")))
     eval_every = max(1, epochs // 10)
     probe_cases = [
         ("rv64: return constant 42", 0, 0, 42),
@@ -824,15 +825,18 @@ def train_code(data_path=CODE_DATA, epochs=CODE_EPOCHS, batch_size=CODE_BATCH,
             pbar.set_postfix(loss=f"{total / count:.4f}", lr=f"{opt.param_groups[0]['lr']:.1e}")
         sched.step()
         avg_loss = total / max(1, count)
+        is_best = avg_loss < best_loss
+        if is_best:
+            best_loss = avg_loss
         ckpt_data = {"model_state": model.state_dict(),
                      "opt_state": opt.state_dict(),
                      "sched_state": sched.state_dict(),
                      "epoch": epoch,
-                     "loss": avg_loss}
-        atomic_save(ckpt_data, CODE_CKPT)
-        if avg_loss < best_loss:
-            best_loss = avg_loss
-            atomic_save(ckpt_data, CODE_CKPT.replace(".pth", "_best.pth"))
+                     "loss": avg_loss,
+                     "best_loss": best_loss}
+        atomic_save(ckpt_data, ckpt_target)
+        if is_best:
+            atomic_save(ckpt_data, ckpt_target.replace(".pth", "_best.pth"))
 
         if dataset.is_binary and ((epoch + 1) % eval_every == 0 or epoch + 1 == epochs):
             from riscv_emu import run_rv64
@@ -848,33 +852,85 @@ def train_code(data_path=CODE_DATA, epochs=CODE_EPOCHS, batch_size=CODE_BATCH,
             if avg_loss < 1e-4 and passed == len(probe_cases):
                 print("Convergence proactive atteinte (loss < 1e-4 et 100% probe), arrêt anticipé.")
                 break
-    print(f"Entraînement code terminé, checkpoint : {CODE_CKPT}")
+    print(f"Entraînement code terminé, checkpoint : {ckpt_target}")
+    if dataset.is_binary and rl_epochs > 0:
+        print(f"\n--- Enchaînement RL GRPO ({rl_epochs} époques) ---")
+        train_riscv_rl(data_path=data_path, epochs=rl_epochs, ckpt_path=ckpt_target)
     if IN_COLAB:
-        files.download(CODE_CKPT)
+        files.download(ckpt_target)
+
+
+def _resolve_code_ckpt(ckpt_path=None):
+    """Résout le chemin du checkpoint code/RISC-V (priorité: explicite > CODE_CKPT > vast_outputs)."""
+    if ckpt_path is not None:
+        return ckpt_path
+    if os.path.exists(CODE_CKPT):
+        return CODE_CKPT
+    vast_ckpt = os.path.join("vast_outputs", "code_checkpoint.pth")
+    if os.path.exists(vast_ckpt):
+        return vast_ckpt
+    return CODE_CKPT
+
+
+_RV64_INVALID_OP_IDS = [BYTE_OFFSET + b for b in range(256) if (b & 0x03) != 0x03]
+
+
+def _apply_rv64_constraints(logits, byte_pos):
+    """Masque les tokens non-RV64IM (PAD/BOS/SEP, opcodes non-32bit, EOS intra-mot)."""
+    masked = logits.clone()
+    masked[..., [PAD, BOS, SEP]] = float("-inf")
+    if byte_pos % 4 == 0:
+        masked[..., _RV64_INVALID_OP_IDS] = float("-inf")
+    else:
+        masked[..., EOS] = float("-inf")
+    return masked
 
 
 @torch.no_grad()
-def _sample_ids(model, prompt, max_new=400, temperature=0.8, top_k=40):
-    """Décodage autorégressif avec cache KV : retourne les IDs générés."""
+def _sample_ids(model, prompt, max_new=400, temperature=0.8, top_k=40,
+                constrain_rv64=False, return_stats=False):
+    """Décodage autorégressif avec cache KV : retourne les IDs générés (et stats optionnelles)."""
     model.eval()
     ids = [BOS] + text_to_ids(prompt)[: MAX_CODE_LEN // 2] + [SEP]
     x = torch.tensor([ids], dtype=torch.long, device=DEVICE)
 
     logits, caches = model(x, use_cache=True)
     generated = []
+    stats = []
     for _ in range(max_new):
         if len(ids) + len(generated) >= model.max_len:
             break
         step = logits[:, -1] / max(temperature, 1e-5)      # (1, vocab)
+        if constrain_rv64:
+            step = _apply_rv64_constraints(step, len(generated))
         if top_k > 0:
             kth = torch.topk(step, min(top_k, step.size(-1))).values[..., -1:]
             step = step.masked_fill(step < kth, float("-inf"))
-        next_id = torch.multinomial(F.softmax(step, dim=-1), 1)  # (1, 1)
-        if next_id.item() == EOS:
+        probs = F.softmax(step, dim=-1)
+        next_id = torch.multinomial(probs, 1)  # (1, 1)
+        tok = next_id.item()
+        if return_stats:
+            valid = torch.isfinite(step[0])
+            p_v = probs[0, valid]
+            ent = float(-(p_v * p_v.clamp_min(1e-12).log()).sum().item())
+            top_v, top_i = torch.topk(probs[0], min(3, probs.size(-1)))
+            top_alts = [
+                (int(ti) - BYTE_OFFSET if int(ti) >= BYTE_OFFSET else None, float(tv))
+                for tv, ti in zip(top_v.tolist(), top_i.tolist()) if tv > 0.0
+            ]
+            stats.append({
+                "pos": len(generated),
+                "token_id": tok,
+                "byte": tok - BYTE_OFFSET if tok >= BYTE_OFFSET else None,
+                "prob": float(probs[0, tok].item()),
+                "entropy": ent,
+                "top_alts": top_alts,
+            })
+        if tok == EOS:
             break
-        generated.append(next_id.item())
+        generated.append(tok)
         logits, caches = model(next_id, caches=caches, use_cache=True)
-    return generated
+    return (generated, stats) if return_stats else generated
 
 
 @torch.no_grad()
@@ -885,24 +941,40 @@ def sample_code(model, prompt, max_new=400, temperature=0.8, top_k=40):
 
 
 @torch.no_grad()
-def sample_binary(model, prompt, max_new=512, temperature=0.2, top_k=20, append_ret=True):
-    """Décodage autorégressif d'octets bruts (instructions 32-bit RV64)."""
+def sample_binary_with_stats(model, prompt, max_new=512, temperature=0.2,
+                             top_k=20, append_ret=True, constrain_rv64=True):
+    """Décodage RV64IM avec statistiques par token (probabilité, entropie)."""
     max_new = max_new - (max_new % 4)
-    gen = _sample_ids(model, prompt, max_new=max_new,
-                      temperature=temperature, top_k=top_k)
+    gen, stats = _sample_ids(model, prompt, max_new=max_new,
+                             temperature=temperature, top_k=top_k,
+                             constrain_rv64=constrain_rv64, return_stats=True)
     raw = bytes(b - BYTE_OFFSET for b in gen if b >= BYTE_OFFSET)
-    raw = raw[: len(raw) - (len(raw) % 4)]
+    aligned_len = len(raw) - (len(raw) % 4)
+    raw = raw[:aligned_len]
+    byte_stats = [s for s in stats if s["byte"] is not None][:aligned_len]
     if append_ret and (len(raw) < 4 or raw[-4:] != b"\x67\x80\x00\x00"):
         raw = raw + b"\x67\x80\x00\x00"
+    return raw, byte_stats
+
+
+@torch.no_grad()
+def sample_binary(model, prompt, max_new=512, temperature=0.2, top_k=20,
+                  append_ret=True, constrain_rv64=True):
+    """Décodage autorégressif d'octets bruts (instructions 32-bit RV64)."""
+    raw, _ = sample_binary_with_stats(
+        model, prompt, max_new=max_new, temperature=temperature,
+        top_k=top_k, append_ret=append_ret, constrain_rv64=constrain_rv64,
+    )
     return raw
 
 
-def generate_code(prompt, temperature=0.8, top_k=40):
-    if not os.path.exists(CODE_CKPT):
+def generate_code(prompt, temperature=0.8, top_k=40, ckpt_path=None):
+    ckpt = _resolve_code_ckpt(ckpt_path)
+    if not os.path.exists(ckpt):
         raise SystemExit(
-            f"'{CODE_CKPT}' introuvable : lancez d'abord `python main.py train-code`.")
+            f"'{ckpt}' introuvable : lancez d'abord `python main.py train-code`.")
     model = CodeGenerator().to(DEVICE)
-    model.load_state_dict(torch.load(CODE_CKPT, map_location=DEVICE,
+    model.load_state_dict(torch.load(ckpt, map_location=DEVICE,
                                      weights_only=True)["model_state"])
     code = sample_code(model, prompt, temperature=temperature, top_k=top_k)
     print(f"# Prompt : {prompt}\n{'-' * 60}\n{code}")
@@ -910,19 +982,22 @@ def generate_code(prompt, temperature=0.8, top_k=40):
 
 
 def generate_riscv(prompt, a0=0, a1=0, temperature=0.2, top_k=20,
-                   run_emu=True, backend="auto", max_retries=4):
-    """Émet des mots 32-bit RV64IM bruts avec vérification/retry proactif."""
+                   run_emu=True, backend="auto", max_retries=4, ckpt_path=None,
+                   best_of=1):
+    """Émet des mots 32-bit RV64IM bruts avec vérification/retry proactif et sélection best-of-N."""
     from riscv_emu import disassemble_rv64, run_rv64
 
-    if not os.path.exists(CODE_CKPT):
+    ckpt = _resolve_code_ckpt(ckpt_path)
+    if not os.path.exists(ckpt):
         raise SystemExit(
-            f"'{CODE_CKPT}' introuvable : lancez d'abord `python main.py train-code --data data/riscv_binary_pairs.jsonl`.")
+            f"'{ckpt}' introuvable : lancez d'abord `python main.py train-code --data data/riscv_binary_pairs.jsonl`.")
     model = CodeGenerator().to(DEVICE)
-    model.load_state_dict(torch.load(CODE_CKPT, map_location=DEVICE,
+    model.load_state_dict(torch.load(ckpt, map_location=DEVICE,
                                      weights_only=True)["model_state"])
 
-    attempts = max(1, max_retries if run_emu else 1)
+    attempts = max(1, max_retries if run_emu else 1, best_of if run_emu else 1)
     best_raw, best_res = b"", None
+    valid_candidates = []
     for attempt in range(attempts):
         cur_k = 1 if attempt == 1 and top_k != 1 else top_k
         cur_temp = min(0.8, temperature + 0.15 * max(0, attempt - 1))
@@ -933,10 +1008,17 @@ def generate_riscv(prompt, a0=0, a1=0, temperature=0.2, top_k=20,
         res = run_rv64(raw, a0=a0, a1=a1, backend=backend)
         best_res = res
         if res.ok and res.mcause is None:
-            if attempt > 0:
+            valid_candidates.append((res.cycles, len(raw), raw, res))
+            if attempt > 0 and len(valid_candidates) == 1:
                 print(f"# [Proactive retry #{attempt}] OK")
-            break
-        print(f"# [Proactive retry {attempt + 1}/{attempts}] emu failed (mcause={res.mcause}, err={res.error!r})")
+            if len(valid_candidates) >= max(1, best_of):
+                break
+        else:
+            print(f"# [Proactive retry {attempt + 1}/{attempts}] emu failed (mcause={res.mcause}, err={res.error!r})")
+
+    if valid_candidates:
+        valid_candidates.sort(key=lambda item: (item[0], item[1]))
+        _, _, best_raw, best_res = valid_candidates[0]
 
     print(f"# Prompt : {prompt}\n# Bytes ({len(best_raw)}): {best_raw.hex()}")
     print(disassemble_rv64(best_raw))
@@ -946,16 +1028,133 @@ def generate_riscv(prompt, a0=0, a1=0, temperature=0.2, top_k=20,
     return best_raw
 
 
+def introspect_riscv(prompt, a0=0, a1=0, temperature=0.2, top_k=20,
+                     backend="auto", ckpt_path=None, trace=True, trace_limit=32):
+    """Introspection complète : confiance/entropie par mot, désassemblage et trace RV64IM."""
+    from riscv_emu import disassemble_rv64, run_rv64
+
+    model = _load_code_model(ckpt_path=ckpt_path)
+    raw, byte_stats = sample_binary_with_stats(
+        model, prompt, temperature=temperature, top_k=top_k,
+    )
+    mean_prob = sum(s["prob"] for s in byte_stats) / max(1, len(byte_stats))
+    mean_ent = sum(s["entropy"] for s in byte_stats) / max(1, len(byte_stats))
+    max_ent = max((s["entropy"] for s in byte_stats), default=0.0)
+
+    print(f"# Introspection : {prompt}")
+    print(f"# Bytes ({len(raw)}): {raw.hex()}")
+    print(f"# Model confidence: mean_prob={mean_prob:.3f} | mean_entropy={mean_ent:.3f} | max_entropy={max_ent:.3f}")
+    for off in range(0, len(byte_stats), 4):
+        chunk = byte_stats[off : off + 4]
+        word_hex = raw[off : off + 4].hex()
+        w_prob = sum(c["prob"] for c in chunk) / len(chunk)
+        w_ent = sum(c["entropy"] for c in chunk) / len(chunk)
+        print(f"  insn@{0x80100000 + off:08x}: {word_hex} | avg_prob={w_prob:.3f} | avg_ent={w_ent:.3f}")
+        if w_ent > 0.25:
+            hi = max(chunk, key=lambda c: c["entropy"])
+            alts = ", ".join(
+                f"{'EOS' if b is None else f'0x{b:02x}'}({p:.2f})"
+                for b, p in hi.get("top_alts", [])
+            )
+            if alts:
+                print(f"    -> uncertain byte+{hi['pos'] % 4} alts: {alts}")
+
+    print(disassemble_rv64(raw))
+    res = run_rv64(raw, a0=a0, a1=a1, backend=backend, trace=trace, trace_limit=trace_limit)
+    print(f"# Emulator ({res.backend}): ok={res.ok} a0={res.exit_a0} cycles={res.cycles} mcause={res.mcause}")
+    if res.opcode_hist:
+        print(f"# Opcode histogram: {res.opcode_hist}")
+    if trace and res.trace:
+        print(f"# Execution trace (first {len(res.trace)} steps):")
+        for row in res.trace:
+            print(f"  c={row['cycle']:02d} pc=0x{row['pc']:08x} {row['op']:<9s} "
+                  f"insn=0x{row['insn']:08x} x{row['rd']:02d}={row['rd_val']} a0={row['a0']} a1={row['a1']}")
+    return {
+        "prompt": prompt,
+        "raw": raw,
+        "token_stats": byte_stats,
+        "mean_prob": mean_prob,
+        "mean_entropy": mean_ent,
+        "exec": res,
+    }
+
+
+def _rollout_rv64(model, ref_model, prompt, max_new, temperature, emu, vec_expects):
+    """Exécute un rollout autorégressif contraint RV64IM et l'évalue sur l'émulateur."""
+    prefix = [BOS] + text_to_ids(prompt)[: MAX_CODE_LEN // 2] + [SEP]
+    cur = torch.tensor([prefix], dtype=torch.long, device=DEVICE)
+    caches = None
+    ref_caches = None
+    log_probs, kl_terms, gen_tokens = [], [], []
+    temp = max(temperature, 1e-4)
+
+    for _ in range(max_new):
+        inp = cur if caches is None else cur[:, -1:]
+        logits, caches = model(inp, caches=caches, use_cache=True)
+        with torch.no_grad():
+            ref_logits, ref_caches = ref_model(inp, caches=ref_caches, use_cache=True)
+        next_logits = _apply_rv64_constraints(logits[0, -1] / temp, len(gen_tokens))
+        ref_step = _apply_rv64_constraints(ref_logits[0, -1] / temp, len(gen_tokens))
+        dist = torch.distributions.Categorical(logits=next_logits)
+        valid_idx = torch.isfinite(next_logits).nonzero(as_tuple=True)[0]
+        cur_lp_v = F.log_softmax(next_logits[valid_idx], dim=-1)
+        ref_lp_v = F.log_softmax(ref_step[valid_idx], dim=-1)
+        kl = (cur_lp_v.exp() * (cur_lp_v - ref_lp_v)).sum()
+
+        tok = dist.sample()
+        log_probs.append(dist.log_prob(tok))
+        kl_terms.append(kl)
+        tok_id = tok.item()
+        if tok_id == EOS:
+            break
+        gen_tokens.append(tok_id)
+        cur = torch.cat([cur, tok.view(1, 1)], dim=1)
+        if cur.size(1) >= MAX_CODE_LEN:
+            break
+
+    raw = bytes(b - BYTE_OFFSET for b in gen_tokens if b >= BYTE_OFFSET)
+    raw = raw[: len(raw) - (len(raw) % 4)]
+    non_empty = len(raw) >= 4
+    if len(raw) < 4 or raw[-4:] != b"\x67\x80\x00\x00":
+        raw = raw + b"\x67\x80\x00\x00"
+
+    passed, trapped, total_cycles = 0, False, 0
+    for ta0, ta1, exp_a0 in vec_expects:
+        res = emu.run(raw, a0=ta0, a1=ta1)
+        if not res.ok or res.mcause is not None:
+            trapped = True
+            break
+        total_cycles += res.cycles
+        if res.exit_a0 == exp_a0:
+            passed += 1
+
+    is_exact = False
+    if not non_empty or trapped:
+        reward = -0.5
+    else:
+        frac = passed / len(vec_expects)
+        reward = 0.2 + 0.8 * frac
+        if passed == len(vec_expects):
+            is_exact = True
+            if (total_cycles / len(vec_expects)) <= 200:
+                reward += 0.05
+
+    lp_sum = torch.stack(log_probs).sum() if log_probs else None
+    kl_mean = torch.stack(kl_terms).mean() if kl_terms else None
+    return lp_sum, kl_mean, reward, is_exact
+
+
 def train_riscv_rl(data_path="data/riscv_binary_pairs.jsonl", epochs=5,
                    lr=1e-5, max_new=64, max_items=32, temperature=0.35,
-                   ckpt_path=None):
-    """Apprentissage par renforcement (REINFORCE + ancre KL) guidé par RV64Emulator."""
+                   ckpt_path=None, group_size=4, kl_coef=0.1):
+    """Apprentissage par renforcement GRPO (group-relative + ancre KL) guidé par RV64Emulator."""
     import copy
     from riscv_emu import RV64Emulator
 
     torch.manual_seed(SEED)
-    ckpt_target = ckpt_path or CODE_CKPT
+    ckpt_target = _resolve_code_ckpt(ckpt_path)
     emu = RV64Emulator(max_steps=50_000)
+    test_vectors = [(7, 3), (0, 0), (1, 1), (10, 4), (48, 18), (-5, 3)]
     tasks = []
     with open(data_path, encoding="utf-8") as f:
         for line in f:
@@ -965,9 +1164,13 @@ def train_riscv_rl(data_path="data/riscv_binary_pairs.jsonl", epochs=5,
             if "bin_hex" not in row:
                 continue
             ref_raw = bytes.fromhex(row["bin_hex"])
-            ref_res = emu.run(ref_raw, a0=7, a1=3)
-            if ref_res.ok and ref_res.mcause is None:
-                tasks.append((row["prompt"], ref_res.exit_a0))
+            vec_expects = []
+            for ta0, ta1 in test_vectors:
+                ref_res = emu.run(ref_raw, a0=ta0, a1=ta1)
+                if ref_res.ok and ref_res.mcause is None:
+                    vec_expects.append((ta0, ta1, ref_res.exit_a0))
+            if vec_expects:
+                tasks.append((row["prompt"], vec_expects))
     if not tasks:
         raise SystemExit(f"Aucune paire bin_hex exécutable trouvée dans '{data_path}'.")
 
@@ -975,7 +1178,7 @@ def train_riscv_rl(data_path="data/riscv_binary_pairs.jsonl", epochs=5,
     if os.path.exists(ckpt_target):
         ckpt = torch.load(ckpt_target, map_location=DEVICE, weights_only=True)
         model.load_state_dict(ckpt["model_state"])
-        print(f"RL : checkpoint chargé depuis '{ckpt_target}' ({len(tasks)} tâches).")
+        print(f"RL (GRPO) : checkpoint chargé depuis '{ckpt_target}' ({len(tasks)} tâches).")
 
     ref_model = copy.deepcopy(model).eval()
     for p in ref_model.parameters():
@@ -984,15 +1187,21 @@ def train_riscv_rl(data_path="data/riscv_binary_pairs.jsonl", epochs=5,
     opt = optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
     baseline = 0.0
     max_new = max(4, max_new - (max_new % 4))
+    group_size = max(1, group_size)
     probe_tasks = tasks[: min(16, len(tasks))]
 
     def _eval_greedy():
         model.eval()
         ok = 0
-        for p_txt, exp_a0 in probe_tasks:
+        for p_txt, vec_expects in probe_tasks:
             raw_g = sample_binary(model, p_txt, max_new=max_new, temperature=0.1, top_k=1)
-            r_g = emu.run(raw_g, a0=7, a1=3)
-            if r_g.ok and r_g.mcause is None and r_g.exit_a0 == exp_a0:
+            all_ok = True
+            for ta0, ta1, exp_a0 in vec_expects:
+                r_g = emu.run(raw_g, a0=ta0, a1=ta1)
+                if not (r_g.ok and r_g.mcause is None and r_g.exit_a0 == exp_a0):
+                    all_ok = False
+                    break
+            if all_ok:
                 ok += 1
         return ok
 
@@ -1005,61 +1214,32 @@ def train_riscv_rl(data_path="data/riscv_binary_pairs.jsonl", epochs=5,
         perm = torch.randperm(len(tasks)).tolist()[:max_items]
         rewards, exacts = [], 0
         for idx in perm:
-            prompt, expected_a0 = tasks[idx]
-            prefix = [BOS] + text_to_ids(prompt)[: MAX_CODE_LEN // 2] + [SEP]
-            cur = torch.tensor([prefix], dtype=torch.long, device=DEVICE)
-            caches = None
-            ref_caches = None
-            log_probs, kl_terms, gen_tokens = [], [], []
+            prompt, vec_expects = tasks[idx]
+            group = [
+                _rollout_rv64(model, ref_model, prompt, max_new, temperature, emu, vec_expects)
+                for _ in range(group_size)
+            ]
+            g_rewards = [r for _, _, r, _ in group]
+            g_mean = sum(g_rewards) / len(g_rewards)
+            g_var = sum((r - g_mean) ** 2 for r in g_rewards) / len(g_rewards)
+            g_std = g_var ** 0.5
 
-            for step in range(max_new):
-                inp = cur if caches is None else cur[:, -1:]
-                logits, caches = model(inp, caches=caches, use_cache=True)
-                with torch.no_grad():
-                    ref_logits, ref_caches = ref_model(inp, caches=ref_caches, use_cache=True)
-                next_logits = logits[0, -1] / max(temperature, 1e-4)
-                dist = torch.distributions.Categorical(logits=next_logits)
-                ref_log_probs = F.log_softmax(ref_logits[0, -1] / max(temperature, 1e-4), dim=-1)
-                cur_log_probs = F.log_softmax(next_logits, dim=-1)
-                kl = (cur_log_probs.exp() * (cur_log_probs - ref_log_probs)).sum()
+            losses = []
+            for lp_sum, kl_mean, r, is_exact in group:
+                rewards.append(r)
+                if is_exact:
+                    exacts += 1
+                if lp_sum is not None:
+                    adv = (r - g_mean) / (g_std + 1e-4) if (group_size > 1 and g_std > 1e-6) else (r - baseline)
+                    losses.append(-(lp_sum * adv) + kl_coef * kl_mean)
 
-                tok = dist.sample()
-                log_probs.append(dist.log_prob(tok))
-                kl_terms.append(kl)
-                tok_id = tok.item()
-                if tok_id == EOS:
-                    break
-                gen_tokens.append(tok_id)
-                cur = torch.cat([cur, tok.view(1, 1)], dim=1)
-                if cur.size(1) >= MAX_CODE_LEN:
-                    break
-
-            raw = bytes(b - BYTE_OFFSET for b in gen_tokens if b >= BYTE_OFFSET)
-            raw = raw[: len(raw) - (len(raw) % 4)]
-            non_empty = len(raw) >= 4
-            if len(raw) < 4 or raw[-4:] != b"\x67\x80\x00\x00":
-                raw = raw + b"\x67\x80\x00\x00"
-
-            res = emu.run(raw, a0=7, a1=3)
-            if non_empty and res.ok and res.mcause is None and res.exit_a0 == expected_a0:
-                reward = 1.0
-                exacts += 1
-            elif non_empty and res.ok and res.mcause is None:
-                reward = 0.0
-            else:
-                reward = -0.5
-
-            rewards.append(reward)
-            if log_probs:
-                advantage = reward - baseline
-                lp_sum = torch.stack(log_probs).sum()
-                kl_mean = torch.stack(kl_terms).mean()
-                loss = -(lp_sum * advantage) + 0.1 * kl_mean
+            if losses:
+                loss = torch.stack(losses).mean()
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
                 nn.utils.clip_grad_norm_(model.parameters(), GRAD_CLIP)
                 opt.step()
-            baseline = 0.9 * baseline + 0.1 * reward
+            baseline = 0.9 * baseline + 0.1 * g_mean
 
         avg_r = sum(rewards) / max(1, len(rewards))
         print(f"RL Epoch {epoch + 1}/{epochs} | reward={avg_r:.3f} | exact={exacts}/{len(rewards)}")
@@ -1142,12 +1322,13 @@ def _causal_add_mask(seq, total):
     return m[None, None]                                   # (1, 1, seq, total)
 
 
-def _load_code_model():
-    if not os.path.exists(CODE_CKPT):
+def _load_code_model(ckpt_path=None):
+    ckpt = _resolve_code_ckpt(ckpt_path)
+    if not os.path.exists(ckpt):
         raise SystemExit(
-            f"'{CODE_CKPT}' introuvable : lancez d'abord `python main.py train-code`.")
+            f"'{ckpt}' introuvable : lancez d'abord `python main.py train-code`.")
     model = CodeGenerator().to(DEVICE)
-    model.load_state_dict(torch.load(CODE_CKPT, map_location=DEVICE,
+    model.load_state_dict(torch.load(ckpt, map_location=DEVICE,
                                      weights_only=True)["model_state"])
     return model.eval()
 
@@ -1161,9 +1342,9 @@ def _code_io_names(n_layers):
     return ins, outs
 
 
-def export_code_onnx():
+def export_code_onnx(ckpt_path=None):
     print("\n--- Exportation ONNX du générateur de code (cache KV) ---")
-    model = _load_code_model()
+    model = _load_code_model(ckpt_path=ckpt_path)
     wrapper = ONNXCodeGenerator(model).to(DEVICE).eval()
     H, Dh, L = wrapper.heads, wrapper.head_dim, wrapper.n_layers
 
@@ -1334,6 +1515,9 @@ def main():
     p.add_argument("--epochs", type=int, default=CODE_EPOCHS)
     p.add_argument("--batch-size", type=int, default=CODE_BATCH)
     p.add_argument("--lr", type=float, default=LR_CODE)
+    p.add_argument("--ckpt", default=None)
+    p.add_argument("--rl-epochs", type=int, default=0,
+                   help="Époques RL GRPO optionnelles après l'entraînement SFT")
 
     p = sub.add_parser("generate-image", help="Génère des images depuis un prompt")
     p.add_argument("--prompt", action="append", required=True,
@@ -1345,6 +1529,7 @@ def main():
     p.add_argument("--prompt", required=True)
     p.add_argument("--temperature", type=float, default=0.8)
     p.add_argument("--top-k", type=int, default=40)
+    p.add_argument("--ckpt", default=None)
 
     p = sub.add_parser("generate-riscv",
                        help="Émet des instructions RV64 32-bit brutes et les teste")
@@ -1357,20 +1542,38 @@ def main():
     p.add_argument("--retries", type=int, default=4,
                    help="Tentatives proactives si l'émulateur échoue")
     p.add_argument("--no-emu", action="store_true")
+    p.add_argument("--ckpt", default=None)
+    p.add_argument("--best-of", type=int, default=1,
+                   help="Nombre de candidats valides à comparer (cycles/taille)")
+
+    p = sub.add_parser("inspect-riscv",
+                       help="Introspection modèle (entropie/confiance) + trace d'exécution RV64")
+    p.add_argument("--prompt", required=True)
+    p.add_argument("--a0", type=int, default=0)
+    p.add_argument("--a1", type=int, default=0)
+    p.add_argument("--temperature", type=float, default=0.2)
+    p.add_argument("--top-k", type=int, default=20)
+    p.add_argument("--backend", choices=["auto", "python", "qemu"], default="auto")
+    p.add_argument("--trace-limit", type=int, default=32)
+    p.add_argument("--no-trace", action="store_true")
+    p.add_argument("--ckpt", default=None)
 
     p = sub.add_parser("rl-riscv",
-                       help="Fine-tuning par renforcement (REINFORCE + émulateur RV64)")
+                       help="Fine-tuning par renforcement (GRPO + émulateur RV64)")
     p.add_argument("--data", default="data/riscv_binary_pairs.jsonl")
     p.add_argument("--epochs", type=int, default=5)
     p.add_argument("--lr", type=float, default=5e-5)
     p.add_argument("--max-new", type=int, default=64)
     p.add_argument("--max-items", type=int, default=32)
     p.add_argument("--temperature", type=float, default=0.7)
+    p.add_argument("--group-size", type=int, default=4)
+    p.add_argument("--kl-coef", type=float, default=0.1)
     p.add_argument("--ckpt", default=None)
 
     sub.add_parser("export-onnx", help="Exporte le générateur d'images en ONNX")
-    sub.add_parser("export-code-onnx",
-                   help="Exporte le générateur de code en ONNX (cache KV)")
+    p = sub.add_parser("export-code-onnx",
+                       help="Exporte le générateur de code en ONNX (cache KV)")
+    p.add_argument("--ckpt", default=None)
 
     p = sub.add_parser("generate-code-onnx",
                        help="Génère du code via le graphe ONNX + cache KV")
@@ -1383,24 +1586,32 @@ def main():
     if args.cmd == "train-image":
         train_image(args.vae_epochs, args.drift_epochs)
     elif args.cmd == "train-code":
-        train_code(args.data, args.epochs, args.batch_size, args.lr)
+        train_code(args.data, args.epochs, args.batch_size, args.lr,
+                   ckpt_path=args.ckpt, rl_epochs=args.rl_epochs)
     elif args.cmd == "generate-image":
         generate_images(args.prompt, n_per_prompt=args.n, out_path=args.out)
     elif args.cmd == "generate-code":
-        generate_code(args.prompt, args.temperature, args.top_k)
+        generate_code(args.prompt, args.temperature, args.top_k, ckpt_path=args.ckpt)
     elif args.cmd == "generate-riscv":
         generate_riscv(args.prompt, a0=args.a0, a1=args.a1,
                        temperature=args.temperature, top_k=args.top_k,
                        run_emu=not args.no_emu, backend=args.backend,
-                       max_retries=args.retries)
+                       max_retries=args.retries, ckpt_path=args.ckpt,
+                       best_of=args.best_of)
+    elif args.cmd == "inspect-riscv":
+        introspect_riscv(args.prompt, a0=args.a0, a1=args.a1,
+                         temperature=args.temperature, top_k=args.top_k,
+                         backend=args.backend, ckpt_path=args.ckpt,
+                         trace=not args.no_trace, trace_limit=args.trace_limit)
     elif args.cmd == "rl-riscv":
         train_riscv_rl(data_path=args.data, epochs=args.epochs, lr=args.lr,
                        max_new=args.max_new, max_items=args.max_items,
-                       temperature=args.temperature, ckpt_path=args.ckpt)
+                       temperature=args.temperature, ckpt_path=args.ckpt,
+                       group_size=args.group_size, kl_coef=args.kl_coef)
     elif args.cmd == "export-onnx":
         export_onnx()
     elif args.cmd == "export-code-onnx":
-        export_code_onnx()
+        export_code_onnx(ckpt_path=args.ckpt)
     elif args.cmd == "generate-code-onnx":
         generate_code_onnx(args.prompt, temperature=args.temperature,
                            top_k=args.top_k, seed=args.seed)

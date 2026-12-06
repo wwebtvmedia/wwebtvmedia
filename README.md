@@ -123,13 +123,14 @@ Prompt: `"rv64 cot: base n<=1 return 1; else return n * rec(n-1)"` (`a0=6`)
 
 | File | Role & Key Components |
 |---|---|
-| [`main.py`](main.py) | **Core models, training, inference & ONNX export (1,412 lines).** Contains: <br>• **Image pipeline**: `TextEncoder` (2-layer transformer), `PromptConditionedVAE` (32×32 → 4×8×8 latents), `DriftNetwork` (ResFiLM + `TimeEmbedding`), `EMA`, `ONNXImageGenerator` (unrolled 20-step RK4 ODE).<br>• **Code / RISC-V pipeline**: `CausalSelfAttention` (with `past_kv` cache), `SwiGLU`, `DecoderBlock`, `CodeGenerator` (byte-level, `VOCAB_SIZE=260`, `dim=384`, `heads=8`, `layers=6`, `max_len=1024`, tied embeddings), `CodePairDataset` (loss masked to code tokens after `SEP`).<br>• **RL & Inference**: `generate_riscv` (proactive trap-retry loop), `train_riscv_rl` (REINFORCE + KL penalty against frozen reference model + greedy guard), `ONNXCodeGenerator` + `export_code_onnx` + `generate_code_onnx`. |
-| [`riscv_emu.py`](riscv_emu.py) | **RV64IM Emulator & Toolchain Wrapper (566 lines).** Implements `RV64Emulator` (full RV64I + M-extension decoder/executor, 64 KB RWX arena at `0x8010_0000`, 64 KB RW mailbox/stack at `0x8100_0000`, PMP bounds, cycle watchdog, `mcause`/`mepc`/`mtval` traps), `assemble_rv64`, `compile_c_to_rv64_bin`, `disassemble_rv64`, `run_qemu_rv64`, `run_rv64`, and `self_test()`. |
-| [`generate_riscv_dataset.py`](generate_riscv_dataset.py) | **RISC-V Binary Corpus Builder (537 lines).** Combines hand-verified synthetic RV64IM kernels (`build_synthetic_entries`), recursive CoT C-compiled kernels (`build_recursive_cot_entries`), LLM-synthesized C functions compiled via `riscv64-gcc` (`build_llm_entries`), and Hugging Face `ronantakizawa/leetcode-assembly` rows (`build_web_entries`) into `data/riscv_binary_pairs.jsonl` (276 pairs). |
+| [`main.py`](main.py) | **Core models, training, inference, RL, introspection & ONNX export.** Contains: <br>• **Image pipeline**: `TextEncoder` (2-layer transformer), `PromptConditionedVAE` (32×32 → 4×8×8 latents), `DriftNetwork` (ResFiLM + `TimeEmbedding`), `EMA`, `ONNXImageGenerator` (unrolled 20-step RK4 ODE).<br>• **Code / RISC-V pipeline**: `CausalSelfAttention` (with `past_kv` cache), `SwiGLU`, `DecoderBlock`, `CodeGenerator` (byte-level, `VOCAB_SIZE=260`, `dim=384`, `heads=8`, `layers=6`, `max_len=1024`, tied embeddings), `CodePairDataset` (loss masked to code tokens after `SEP`).<br>• **RL, Inference & Introspection**: `generate_riscv` (proactive trap-retry + `--best-of` cycle/size ranking), `introspect_riscv` / `inspect-riscv` (per-word confidence/entropy + top alternatives + execution trace), `train_riscv_rl` (GRPO group-relative RL + KL anchor + greedy guard), `ONNXCodeGenerator` + `export_code_onnx` + `generate_code_onnx`. |
+| [`riscv_emu.py`](riscv_emu.py) | **RV64IM Emulator & Toolchain Wrapper.** Implements `RV64Emulator` (full RV64I + M-extension decoder/executor, 64 KB RWX arena at `0x8010_0000`, 64 KB RW mailbox/stack at `0x8100_0000`, PMP bounds, cycle watchdog, `mcause`/`mepc`/`mtval` traps, `trace` & `opcode_hist` introspection), `assemble_rv64`, `compile_c_to_rv64_bin`, `disassemble_rv64`, `run_qemu_rv64`, `run_rv64`, and `self_test()`. |
+| [`generate_riscv_dataset.py`](generate_riscv_dataset.py) | **RISC-V Binary Corpus Builder.** Combines hand-verified synthetic RV64IM kernels (`build_synthetic_entries`), algorithmic/bit-manipulation/mailbox C-compiled kernels (`build_algo_and_mailbox_entries`), recursive CoT C-compiled kernels (`build_recursive_cot_entries`), parallel parameterized C-kernel scaling (`build_scaled_c_entries` via `--scale N --workers W`), LLM-synthesized C functions (`build_llm_entries`), and Hugging Face `ronantakizawa/leetcode-assembly` rows (`build_web_entries`). |
 | [`generate_dataset.py`](generate_dataset.py) | **Two-Phase LLM Code Dataset Generator.** Produces `(prompt, code)` JSONL pairs using Anthropic Claude (`AnthropicProvider`) or DeepSeek (`DeepSeekProvider`) with Pydantic schemas, resume/deduplication, and `--dry-run`. |
 | [`svg_fit.py`](svg_fit.py) | **Differentiable SVG Rasterizer (`DiffSVG`).** Parameterizes N colored ellipses + background, renders with soft coverage & source-over compositing in PyTorch, optimizes MSE against a target image or LLM-generated SVG, and reports `MSE` / `PSNR`. |
+| [`scripts/rv64_board_runner.c`](scripts/rv64_board_runner.c) | **Native RV64IM Board Runner.** Standalone C runner (`mmap` RWX arena, `sigsetjmp` `SIGILL`/`SIGSEGV`/`SIGBUS` trap handling, `[iters]` benchmarking) for executing generated `.bin` kernels directly on RISC-V Linux SBCs. |
 | [`scripts/vast_manager.py`](scripts/vast_manager.py) | **Vast.ai GPU Orchestrator.** Searches/rents GPU instances, deploys the repo, launches `tmux` training (`image`, `code`, `riscv`, `both`), streams logs, and pulls artifacts into `vast_outputs/`. |
-| [`tests/test_nonreg.py`](tests/test_nonreg.py) | **Non-Regression Test Suite (11 tests).** Verifies `RV64Emulator`, recursive C compilation, dataset alignment, KV-cache equivalence (`atol=1e-5`), proactive retry on traps, single-step RL, mocked LLM synthesis, and 16 trained RV64IM inference kernels. |
+| [`tests/test_nonreg.py`](tests/test_nonreg.py) | **Non-Regression Test Suite (19 tests).** Verifies `RV64Emulator` (including 64-bit `DIV`/`REM` precision and execution tracing), recursive C compilation, dataset alignment & parallel `--scale` generation, KV-cache equivalence (`atol=1e-5`), RV64 framing constraints & checkpoint resolution, proactive retry & `--best-of` ranking, `inspect-riscv` introspection, GRPO RL, mocked LLM synthesis, and 16 trained RV64IM inference kernels. |
 
 ---
 
@@ -152,17 +153,18 @@ python3 -m unittest discover -s tests -v
 ### RISC-V Binary Training, RL & Inference
 
 ```bash
-# 1. Build the RV64IM dataset (276 pairs)
-python3 generate_riscv_dataset.py --limit 100 --out data/riscv_binary_pairs.jsonl
+# 1. Build the RV64IM dataset (319 base pairs, or scale with --scale N)
+python3 generate_riscv_dataset.py --limit 100 --scale 1000 --workers 8 --out data/riscv_binary_pairs.jsonl
 
-# 2. Train CodeGenerator on raw 4-byte RV64IM instructions
-python3 main.py train-code --data data/riscv_binary_pairs.jsonl --epochs 200
+# 2. Train CodeGenerator on raw 4-byte RV64IM instructions (optionally chain GRPO RL)
+python3 main.py train-code --data data/riscv_binary_pairs.jsonl --epochs 200 --rl-epochs 5
 
-# 3. Fine-tune with KL-anchored REINFORCE using RV64Emulator rewards
-python3 main.py train-riscv-rl --data data/riscv_binary_pairs.jsonl --epochs 5
+# 3. Fine-tune with KL-anchored GRPO using RV64Emulator rewards
+python3 main.py rl-riscv --data data/riscv_binary_pairs.jsonl --epochs 5 --group-size 4
 
-# 4. Generate and execute RV64IM machine code
-python3 main.py generate-riscv --prompt "rv64: add two integers a + b" --a0 4 --a1 5
+# 4. Generate, rank (--best-of), and introspect RV64IM machine code
+python3 main.py generate-riscv --prompt "rv64: add two integers a + b" --a0 4 --a1 5 --best-of 3
+python3 main.py inspect-riscv --prompt "rv64: gcd of a and b" --a0 48 --a1 18
 ```
 
 ### Image Generation, Code ONNX & DiffSVG
@@ -179,7 +181,7 @@ python3 svg_fit.py --shapes 60 --steps 500
 
 ## Review & Proposed Enhancements
 
-1. **Checkpoint Synchronization**: `vast_outputs/code_checkpoint.pth` contains the 193-epoch trained model (loss `0.000375`, 16/16 kernel tests passing), whereas the root `code_checkpoint.pth` is an older epoch-1 checkpoint. Adding a `--ckpt` CLI argument to `generate-riscv` and `export-code-onnx` (or copying `vast_outputs/code_checkpoint.pth` to `code_checkpoint.pth` and re-exporting `wwebtvmedia_code_generator.onnx`) will prevent CLI inference from loading the under-trained checkpoint.
-2. **Multi-Input RL Reward**: `train_riscv_rl` currently evaluates candidate programs on a single input pair `(a0=7, a1=3)`, which can reward constant-returning shortcuts. Evaluating across 3–5 randomized test vectors `(a0, a1)` per task will prevent reward hacking.
-3. **4-Byte Alignment & Epilogue Constraint**: Because `CodeGenerator` operates at byte-level (`VOCAB_SIZE=260`), decoding can emit unaligned lengths or premature `0x00` bytes. Enforcing 4-byte alignment and stopping cleanly on `ret` (`0x67 0x80 0x00 0x00`) during sampling will reduce illegal-instruction traps.
-4. **32-bit Word / Subword Tokenization**: Replacing byte-level tokens with 16-bit halfword or 32-bit instruction-field tokens would cut sequence length by 2×–4× and eliminate invalid opcode alignment errors.
+1. **Checkpoint Synchronization (Implemented)**: Added `--ckpt` to `generate-code`, `generate-riscv`, `rl-riscv`, and `export-code-onnx` via `_resolve_code_ckpt` (explicit `--ckpt` > `code_checkpoint.pth` > `vast_outputs/code_checkpoint.pth`).
+2. **Multi-Input RL Reward (Implemented)**: `train_riscv_rl` now evaluates candidate programs across 6 test vectors `[(7, 3), (0, 0), (1, 1), (10, 4), (48, 18), (-5, 3)]` with a cycle-efficiency bonus (`<= 200` avg cycles) to prevent constant-returning shortcuts.
+3. **4-Byte Alignment & Framing Constraint (Implemented)**: `_apply_rv64_constraints` enforces `(b & 0x03) == 0x03` at 4-byte instruction boundaries and blocks `PAD`/`BOS`/`SEP` and mid-word `EOS` in both `sample_binary` and `train_riscv_rl`.
+4. **32-bit Word / Subword Tokenization (Future)**: Replacing byte-level tokens with 16-bit halfword or 32-bit instruction-field tokens would cut sequence length by 2×–4× and eliminate invalid opcode alignment errors.
