@@ -129,8 +129,10 @@ Prompt: `"rv64 cot: base n<=1 return 1; else return n * rec(n-1)"` (`a0=6`)
 | [`generate_dataset.py`](generate_dataset.py) | **Two-Phase LLM Code Dataset Generator.** Produces `(prompt, code)` JSONL pairs using Anthropic Claude (`AnthropicProvider`) or DeepSeek (`DeepSeekProvider`) with Pydantic schemas, resume/deduplication, and `--dry-run`. |
 | [`svg_fit.py`](svg_fit.py) | **Differentiable SVG Rasterizer (`DiffSVG`).** Parameterizes N colored ellipses + background, renders with soft coverage & source-over compositing in PyTorch, optimizes MSE against a target image or LLM-generated SVG, and reports `MSE` / `PSNR`. |
 | [`scripts/rv64_board_runner.c`](scripts/rv64_board_runner.c) | **Native RV64IM Board Runner.** Standalone C runner (`mmap` RWX arena, `sigsetjmp` `SIGILL`/`SIGSEGV`/`SIGBUS` trap handling, `[iters]` benchmarking) for executing generated `.bin` kernels directly on RISC-V Linux SBCs. |
+| [`scripts/rv64_local_onnx_toolgen.py`](scripts/rv64_local_onnx_toolgen.py) | **Local On-Board ONNX RV64IM Tool Generator.** Zero-PyTorch, zero-`gcc` (`onnxruntime` + `numpy` + `ctypes`/`mmap`) script that runs `wwebtvmedia_code_generator.onnx` directly on a RISC-V Linux board to synthesize, register, and execute new RV64IM `.bin` tools natively. |
 | [`scripts/quickstart_hf_rv64.sh`](scripts/quickstart_hf_rv64.sh) | **One-Command Install & Hugging Face Verification.** Installs `.venv`/dependencies, downloads the latest `wwebtvmedia_code_generator.onnx` and `code_checkpoint.pth` from `webtvmedianet/wwebtvmedia`, runs `riscv_emu.py test`, and executes the PyTorch + ONNX inference suite. |
 | [`scripts/test_inference_and_binary.py`](scripts/test_inference_and_binary.py) | **End-to-End Inference & Binary Test Runner.** Verifies raw RV64IM `.bin` execution, C-compiled mailbox kernels, trap handling, 16 trained inference kernels, and ONNX parity (supports `--bin`, `--prompt`, `--best-of`, and `--ckpt`). |
+| [`scripts/test_platform.py`](scripts/test_platform.py) | **Interactive RV64IM Web Test Platform.** Zero-dependency local web UI & JSON API (`http://127.0.0.1:8080`) for prompt-to-RV64IM generation (PyTorch + ONNX KV-cache), raw hex emulation, disassembly, register/trace inspection, and 16-kernel benchmarking. |
 | [`scripts/vast_manager.py`](scripts/vast_manager.py) | **Vast.ai GPU Orchestrator.** Searches/rents GPU instances, deploys the repo, launches `tmux` training (`image`, `code`, `riscv`, `both`), streams logs, and pulls artifacts into `vast_outputs/`. |
 | [`tests/test_nonreg.py`](tests/test_nonreg.py) | **Non-Regression Test Suite (19 tests).** Verifies `RV64Emulator` (including 64-bit `DIV`/`REM` precision and execution tracing), recursive C compilation, dataset alignment & parallel `--scale` generation, KV-cache equivalence (`atol=1e-5`), RV64 framing constraints & checkpoint resolution, proactive retry & `--best-of` ranking, `inspect-riscv` introspection, GRPO RL, mocked LLM synthesis, and 16 trained RV64IM inference kernels. |
 
@@ -155,6 +157,7 @@ source .venv/bin/activate
 python3 riscv_emu.py test
 python3 scripts/test_inference_and_binary.py
 python3 scripts/test_inference_and_binary.py --bin kernel.bin --a0 4 --a1 5 --expect 9
+python3 scripts/test_platform.py --port 8080   # interactive web UI at http://127.0.0.1:8080/
 python3 -m unittest discover -s tests -v
 ```
 
