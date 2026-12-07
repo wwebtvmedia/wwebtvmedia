@@ -622,18 +622,29 @@ def compile_c_to_m85_bin(c_source: str, opt: str = "-O2") -> bytes:
         bin_path = os.path.join(tmp, "kernel.bin")
         with open(c_path, "w", encoding="utf-8") as f:
             f.write(c_source)
-        subprocess.run(
+        c_flag = "-mcpu=cortex-m85"
+        res_cc = subprocess.run(
             [
-                cc, "-mcpu=cortex-m85", "-mthumb", opt,
+                cc, c_flag, "-mthumb", opt,
                 "-ffreestanding", "-nostdlib", "-c", c_path, "-o", obj_path,
             ],
-            check=True,
             capture_output=True,
             text=True,
         )
+        if res_cc.returncode != 0:
+            c_flag = "-march=armv8.1-m.main"
+            subprocess.run(
+                [
+                    cc, c_flag, "-mthumb", opt,
+                    "-ffreestanding", "-nostdlib", "-c", c_path, "-o", obj_path,
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
         subprocess.run(
             [
-                cc, "-mcpu=cortex-m85", "-mthumb", "-nostdlib",
+                cc, c_flag, "-mthumb", "-nostdlib",
                 "-Wl,-Ttext=0x10000000", obj_path, "-o", elf_path,
             ],
             check=True,

@@ -9,8 +9,7 @@ cd "$ROOT"
 echo "Installing system dependencies..."
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq git tmux rsync gcc-riscv64-unknown-elf binutils-riscv64-unknown-elf qemu-user gcc-riscv64-linux-gnu || \
-    apt-get install -y -qq git tmux rsync gcc-riscv64-unknown-elf binutils-riscv64-unknown-elf qemu-user
+apt-get install -y -qq git tmux rsync gcc-arm-none-eabi binutils-arm-none-eabi
 
 echo "Installing Python dependencies (reusing container PyTorch if present)..."
 python3 -m pip install --upgrade pip -q

@@ -331,7 +331,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_deploy.add_argument("--skip-setup", action="store_true", help="Skip running scripts/vast_setup.sh")
 
     p_train = sub.add_parser("train", help="Start training inside tmux on Vast.ai")
-    p_train.add_argument("--mode", choices=["image", "code", "riscv", "both"], default="image")
+    p_train.add_argument("--mode", choices=["image", "code", "m85", "both"], default="m85")
     p_train.add_argument("extra", nargs=argparse.REMAINDER, help="Extra arguments passed to main.py")
 
     sub.add_parser("status", help="Check remote GPU, processes, artifacts, and log tail")
@@ -345,7 +345,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_watch = sub.add_parser("watch", help="Poll remote status and pull artifacts periodically")
     p_watch.add_argument("--interval", type=int, default=300, help="Poll interval in seconds (default: 300)")
-    p_watch.add_argument("--mode", choices=["image", "code", "riscv", "both"], default="image")
+    p_watch.add_argument("--mode", choices=["image", "code", "m85", "both"], default="m85")
     p_watch.add_argument("--auto-restart", action="store_true", help="Restart training if process exited")
 
     p_emu = sub.add_parser("test-emu", help="Run RISC-V emulator & binary emission test on Vast.ai")
