@@ -607,6 +607,44 @@ def run_m85(
     )
 
 
+def compile_c_to_m85_bin(c_source: str, opt: str = "-O2") -> bytes:
+    """Compile a freestanding C function into a raw Thumb-2 Cortex-M85 .bin."""
+    cc = shutil.which("arm-none-eabi-gcc")
+    objcopy = shutil.which("arm-none-eabi-objcopy")
+    if not cc or not objcopy:
+        raise RuntimeError(
+            "arm-none-eabi-gcc and arm-none-eabi-objcopy are required to compile C to Cortex-M85."
+        )
+    with tempfile.TemporaryDirectory() as tmp:
+        c_path = os.path.join(tmp, "kernel.c")
+        obj_path = os.path.join(tmp, "kernel.o")
+        elf_path = os.path.join(tmp, "kernel.elf")
+        bin_path = os.path.join(tmp, "kernel.bin")
+        with open(c_path, "w", encoding="utf-8") as f:
+            f.write(c_source)
+        subprocess.run(
+            [
+                cc, "-mcpu=cortex-m85", "-mthumb", opt,
+                "-ffreestanding", "-nostdlib", "-c", c_path, "-o", obj_path,
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        subprocess.run(
+            [
+                cc, "-mcpu=cortex-m85", "-mthumb", "-nostdlib",
+                "-Wl,-Ttext=0x10000000", obj_path, "-o", elf_path,
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        subprocess.run([objcopy, "-O", "binary", elf_path, bin_path], check=True)
+        with open(bin_path, "rb") as f:
+            return f.read()
+
+
 def disassemble_m85(code_bytes: bytes) -> str:
     """Disassemble Thumb/Thumb-2 binary via arm-none-eabi-objdump or halfword fallback."""
     objdump = shutil.which("arm-none-eabi-objdump")

@@ -8,7 +8,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from unittest.mock import patch
+
 from cortexm85_emu import CortexM85Emulator, run_m85, self_test
+from scripts.generate_m85_c_tests import (
+    BUILTIN_M85_C_TESTS,
+    compile_and_verify_cases,
+)
 from scripts.m85_local_onnx_toolgen import register_and_verify_m85_tool
 from scripts.test_platform import handle_emulate
 
@@ -68,6 +74,18 @@ class CortexM85Tests(unittest.TestCase):
         self.assertTrue(out["exec"]["ok"])
         self.assertEqual(out["exec"]["exit_r0"], 33)
         self.assertEqual(out["vector_results"][0]["exit_r0"], 7)
+
+    def test_generate_m85_c_tests_pipeline(self) -> None:
+        add_case = [BUILTIN_M85_C_TESTS[0]]
+        with tempfile.TemporaryDirectory() as tmp:
+            out_jsonl = Path(tmp) / "m85_tests.jsonl"
+            with patch("scripts.generate_m85_c_tests.shutil.which", return_value="/usr/bin/arm-none-eabi-gcc"), \
+                 patch("scripts.generate_m85_c_tests.compile_c_to_m85_bin", return_value=bytes.fromhex("08447047")):
+                summary = compile_and_verify_cases(add_case, out_path=out_jsonl)
+            self.assertTrue(summary["has_arm_gcc"])
+            self.assertEqual(summary["compiled"], 1)
+            self.assertEqual(summary["verified"], 1)
+            self.assertTrue(out_jsonl.exists())
 
 
 if __name__ == "__main__":
