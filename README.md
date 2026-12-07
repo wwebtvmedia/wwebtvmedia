@@ -51,6 +51,10 @@ pipeline_tag: text-generation
 ## Quickstart & Testing
 
 ```bash
+# Build Cortex-M85 (prompt, bin_hex) training corpus from compiled C kernels & train
+python3 generate_m85_dataset.py --scale 500 --workers 8 --out data/m85_binary_pairs.jsonl
+python3 main.py train-code --data data/m85_binary_pairs.jsonl --epochs 200
+
 # Run Cortex-M85 emulator self-test and unit tests
 python3 cortexm85_emu.py test
 python3 -m unittest discover -s tests -v

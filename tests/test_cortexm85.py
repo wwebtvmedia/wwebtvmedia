@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from cortexm85_emu import CortexM85Emulator, run_m85, self_test
+from generate_m85_dataset import build_dataset
 from scripts.generate_m85_c_tests import (
     BUILTIN_M85_C_TESTS,
     compile_and_verify_cases,
@@ -86,6 +87,18 @@ class CortexM85Tests(unittest.TestCase):
             self.assertEqual(summary["compiled"], 1)
             self.assertEqual(summary["verified"], 1)
             self.assertTrue(out_jsonl.exists())
+
+    def test_generate_m85_dataset_bin_hex(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "m85_pairs.jsonl"
+            stats = build_dataset(out_path, scale=0, workers=1)
+            self.assertGreaterEqual(stats["synthetic"], 4)
+            lines = [json.loads(line) for line in out_path.read_text(encoding="utf-8").splitlines()]
+            self.assertGreaterEqual(len(lines), 4)
+            for row in lines:
+                self.assertIn("prompt", row)
+                self.assertIn("bin_hex", row)
+                self.assertEqual(len(bytes.fromhex(row["bin_hex"])) % 2, 0)
 
 
 if __name__ == "__main__":
