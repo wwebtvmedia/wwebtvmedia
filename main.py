@@ -797,10 +797,10 @@ def train_code(data_path=CODE_DATA, epochs=CODE_EPOCHS, batch_size=CODE_BATCH,
         best_loss = ckpt.get("best_loss", ckpt.get("loss", float("inf")))
     eval_every = max(1, epochs // 10)
     probe_cases = [
-        ("rv64: return constant 42", 0, 0, 42),
-        ("rv64: add two integers a + b", 4, 5, 9),
-        ("rv64: subtract b from a", 10, 3, 7),
-        ("rv64: multiply a by b", 6, 7, 42),
+        ("m85: return constant 42", 0, 0, 42),
+        ("m85: add two integers r0 + r1", 4, 5, 9),
+        ("m85: subtract r1 from r0", 10, 3, 7),
+        ("m85: multiply r0 by r1", 6, 7, 42),
     ]
 
     model.train()
@@ -839,16 +839,19 @@ def train_code(data_path=CODE_DATA, epochs=CODE_EPOCHS, batch_size=CODE_BATCH,
             atomic_save(ckpt_data, ckpt_target.replace(".pth", "_best.pth"))
 
         if dataset.is_binary and ((epoch + 1) % eval_every == 0 or epoch + 1 == epochs):
-            from riscv_emu import run_rv64
+            from cortexm85_emu import run_m85
             model.eval()
             passed = 0
-            for p_txt, a0, a1, expected in probe_cases:
-                raw = sample_binary(model, p_txt, temperature=0.1, top_k=1)
-                res = run_rv64(raw, a0=a0, a1=a1, backend="python")
-                if res.ok and res.exit_a0 == expected:
+            for p_txt, r0, r1, expected in probe_cases:
+                raw = sample_binary(
+                    model, p_txt, temperature=0.1, top_k=1,
+                    append_ret=False, constrain_rv64=False,
+                )
+                res = run_m85(raw, r0=r0, r1=r1)
+                if res.ok and res.exit_r0 == expected:
                     passed += 1
             model.train()
-            print(f"[Proactive Emu Probe @ epoch {epoch + 1}] {passed}/{len(probe_cases)} passed (loss={avg_loss:.4f})")
+            print(f"[Proactive M85 Probe @ epoch {epoch + 1}] {passed}/{len(probe_cases)} passed (loss={avg_loss:.4f})")
             if avg_loss < 1e-4 and passed == len(probe_cases):
                 print("Convergence proactive atteinte (loss < 1e-4 et 100% probe), arrêt anticipé.")
                 break
@@ -944,15 +947,16 @@ def sample_code(model, prompt, max_new=400, temperature=0.8, top_k=40):
 def sample_binary_with_stats(model, prompt, max_new=512, temperature=0.2,
                              top_k=20, append_ret=True, constrain_rv64=True):
     """Décodage RV64IM avec statistiques par token (probabilité, entropie)."""
-    max_new = max_new - (max_new % 4)
+    align = 4 if constrain_rv64 else 2
+    max_new = max_new - (max_new % align)
     gen, stats = _sample_ids(model, prompt, max_new=max_new,
                              temperature=temperature, top_k=top_k,
                              constrain_rv64=constrain_rv64, return_stats=True)
     raw = bytes(b - BYTE_OFFSET for b in gen if b >= BYTE_OFFSET)
-    aligned_len = len(raw) - (len(raw) % 4)
+    aligned_len = len(raw) - (len(raw) % align)
     raw = raw[:aligned_len]
     byte_stats = [s for s in stats if s["byte"] is not None][:aligned_len]
-    if append_ret and (len(raw) < 4 or raw[-4:] != b"\x67\x80\x00\x00"):
+    if append_ret and constrain_rv64 and (len(raw) < 4 or raw[-4:] != b"\x67\x80\x00\x00"):
         raw = raw + b"\x67\x80\x00\x00"
     return raw, byte_stats
 
